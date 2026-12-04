@@ -1,0 +1,15 @@
+{
+  "backend": "adb",
+  "adb_serial": null,
+  "deck": ["Hog Rider", "Valkyrie", "Fireball", "The Log", "Musketeer", "Ice Spirit", "Cannon", "Skeletons"],
+  "macros": {
+    "pig push": "hog rider left bridge then ice spirit left bridge",
+    "defend left": "valkyrie front left tower",
+    "finish him": "fireball their king"
+  },
+  "speculative": true,
+  "stable_partial_s": 0.3,
+  "elixir_wait_s": 6.0,
+  "match_threshold": 0.55,
+  "overlay_port": 8765
+}

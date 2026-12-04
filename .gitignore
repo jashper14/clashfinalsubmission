@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+.pytest_cache/
+models/
+templates/
+config.json
+calibration_preview.png
+hand_capture.png
+.DS_Store
