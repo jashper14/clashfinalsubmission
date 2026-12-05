@@ -20,19 +20,24 @@ import cv2
 import numpy as np
 
 from .advisor import Advice, Threat, advise, find_threats
-from .arena import LEFT_X, RIGHT_X, resolve
-from .arena import ROWS, ZONE_FEATURES
-from .parser import awaits_zone_word
-from .cards import Card
+from .arena import LEFT_X, RIGHT_X, ROWS, ZONE_FEATURES, resolve
+from .cards import Card, normalize_phrase
 from .coach import load_history, suggest_deck
 from .config import Config, Layout
 from .devices import Device
 from .match import MatchTracker, Play, fetch_result, label_last
-from .parser import Command, CommandParser
-from .cards import normalize_phrase
+from .parser import Command, CommandParser, awaits_zone_word
 from .vision import ElixirReader, HandReader, HandSlot, crop
 
 ZONE_WAIT_S = 0.4  # extra pause after "card left" so "attack" / "defence" can still follow
+SLOT_COOLDOWN_S = 0.35  # a played slot shows the next card after this animation
+CONFIRM_TIMEOUT_S = 1.5  # how long to watch the elixir bar for proof that a play landed
+CONFIRM_TOLERANCE = 0.6  # elixir read noise allowed when checking the drop after a play
+THREAT_EVERY_N_FRAMES = 3  # enemy detection is the costliest vision step; ~6 times a second is plenty
+STATE_EMIT_S = 0.1  # overlay hand / elixir refresh interval
+STABLE_POLL_S = 0.03  # how often the stable-partial loop checks for a pause
+HISTORY_MAX = 2000  # finished plays kept in memory (the overlay and tests read the recent ones)
+MAX_TAP_MARKS = 12
 
 
 @dataclass
@@ -46,6 +51,8 @@ class Snapshot:
 
 
 class EventBus:
+    """Fan-out of controller events to every overlay tab (one bounded queue each)."""
+
     def __init__(self):
         self._subs: list[queue.Queue] = []
         self._lock = threading.Lock()
@@ -103,6 +110,10 @@ REPORT_S = 6.0  # how long a spoken "enemy tank left" stays valid
 
 
 class Controller:
+    """Turns parsed voice commands into taps, using a continuously refreshed
+    view of the hand and elixir.  Thread-safe entry points: submit_text,
+    submit_partial, cancel, start_battle, home, set_result."""
+
     def __init__(self, cfg: Config, device: Device, hand_reader: HandReader,
                  bus: EventBus | None = None, verbose: bool = True):
         self.cfg = cfg
@@ -124,6 +135,10 @@ class Controller:
         self._last_plays: list[Command] = []
         self.history: list[dict] = []
         self._n_submitted = 0
+        self._n_finished = 0
+        self._frame_no = 0
+        self._last_threats: list[Threat] = []
+        self.mic_live: bool | None = None
         self._fresh_after = 0.0
         self.paused = False
         self._spec: dict[int, list[Command]] = {}  # utterance -> commands already fired early
@@ -162,6 +177,7 @@ class Controller:
 
     # --------------------------------------------------------------- vision
     def refresh(self) -> Snapshot:
+        """Take a screenshot, read hand + elixir and publish the new snapshot."""
         t0 = time.perf_counter()
         frame = self.device.screenshot()
         t1 = time.perf_counter()
@@ -191,7 +207,7 @@ class Controller:
             now = time.perf_counter()
             if now - fps_t0 >= 1.0:
                 fps, frames, fps_t0 = frames / (now - fps_t0), 0, now
-            if now - last_emit >= 0.1:
+            if now - last_emit >= STATE_EMIT_S:
                 last_emit = now
                 self.bus.emit(
                     "state",
@@ -203,6 +219,7 @@ class Controller:
             time.sleep(self.cfg.poll_interval_s)
 
     def wait_snapshot_after(self, t: float, timeout: float) -> Snapshot:
+        """Block until a snapshot newer than ``t`` exists (or ``timeout``), return the latest."""
         deadline = time.perf_counter() + timeout
         with self._snap_cond:
             while self.snap.t <= t and not self._stop.is_set():
@@ -213,12 +230,17 @@ class Controller:
             return self.snap
 
     # --------------------------------------------------------------- advice
-    def _threats(self, snap: Snapshot) -> list[Threat]:
-        now_seen = find_threats(snap.frame, snap.layout)
-        # must be visible in two frames in a row, which drops flashes and effects
-        steady = [t for t in now_seen
-                  if any(abs(t.tx - p.tx) < 2 and abs(t.ty - p.ty) < 2 for p in self._seen)]
-        self._seen = now_seen
+    def _threats(self, snap: Snapshot, force: bool = False) -> list[Threat]:
+        self._frame_no += 1
+        if not force and self._frame_no % THREAT_EVERY_N_FRAMES:
+            steady = self._last_threats
+        else:
+            now_seen = find_threats(snap.frame, snap.layout)
+            # must be visible in two scans in a row, which drops flashes and effects
+            steady = [t for t in now_seen
+                      if any(abs(t.tx - p.tx) < 2 and abs(t.ty - p.ty) < 2 for p in self._seen)]
+            self._seen = now_seen
+            self._last_threats = steady
         if self._report and time.perf_counter() - self._report[0] < REPORT_S:
             said = self._report[1]
             same = next((t for t in steady if t.lane == said.lane), said)
@@ -226,7 +248,7 @@ class Controller:
         return steady
 
     def _update_advice(self, snap: Snapshot, force: bool = False) -> None:
-        new = advise([s.card for s in snap.hand], snap.elixir, self._threats(snap))
+        new = advise([s.card for s in snap.hand], snap.elixir, self._threats(snap, force))
         now = time.perf_counter()
         old = self.advice
         if old and not force and now - self._advice_t < ADVICE_HOLD_S and any(s.card is old.card for s in snap.hand):
@@ -296,8 +318,7 @@ class Controller:
     def _stable_partial_loop(self) -> None:
         """If the live transcript stops changing for a moment, the speaker has
         paused: fire the trailing command without waiting for end-of-speech."""
-        while not self._stop.is_set():
-            time.sleep(0.03)
+        while not self._stop.wait(STABLE_POLL_S):
             if not self.cfg.speculative:
                 continue
             with self._partial_lock:
@@ -382,7 +403,7 @@ class Controller:
 
     def _report_early(self, utt_id: int, t_heard: float, t_speech_end: float | None) -> None:
         """How much sooner early-fired plays landed than waiting for the final transcript."""
-        for rec in self.history:
+        for rec in self.history[-50:]:  # early plays of this utterance are among the last few
             if rec.get("utt") == utt_id and rec.get("t_done"):
                 rec["ahead_ms"] = round((t_heard - rec["t_done"]) * 1000)
                 if t_speech_end and rec.get("latency"):
@@ -390,6 +411,7 @@ class Controller:
                 self.bus.emit("job", **{k: v for k, v in rec.items() if k != "t_done"})
 
     def cancel(self) -> None:
+        """Drop every queued play and abort the one waiting for elixir."""
         self._cancel.set()
         dropped = 0
         while True:
@@ -402,6 +424,7 @@ class Controller:
         self.log(f"cancelled ({dropped} queued)")
 
     def learn(self, slot: int, card: Card) -> None:
+        """Save what hand slot ``slot`` looks like right now as ``card``'s template."""
         snap = self.wait_snapshot_after(time.perf_counter(), 1.0)
         if snap.frame is None:
             self.log("learn failed: no screenshot yet")
@@ -412,6 +435,7 @@ class Controller:
         self.bus.emit("learned", slot=slot + 1, card=card.name, known=self.hand.known_cards)
 
     def card_cost(self, card: Card | None) -> int | None:
+        """Elixir cost, honouring per-card overrides in config.json."""
         if card is None:
             return None
         return self.cfg.card_costs.get(card.name, card.cost)
@@ -524,10 +548,10 @@ class Controller:
                     time.sleep(self.cfg.tap_delay_s)
                 self.device.tap(px, py)
             t_done = time.perf_counter()
-            self._slot_busy_until[slot] = t_done + 0.35  # card cycle animation
+            self._slot_busy_until[slot] = t_done + SLOT_COOLDOWN_S
             self._fresh_after = t_done + self.cfg.settle_s
             self.taps.append({"t": time.time(), "x": px, "y": py, "slot": slot, "label": card.name if card else f"slot {slot + 1}"})
-            del self.taps[:-12]
+            del self.taps[:-MAX_TAP_MARKS]
             detail = f"slot {slot + 1} -> ({px},{py})" + (" [clamped to your side]" if target.clamped else "")
             if cmd.location.feature in ZONE_FEATURES:
                 self.bus.emit("zone", card=card.name if card else None, zone=target.label,
@@ -535,8 +559,8 @@ class Controller:
             # confirm the game accepted it: elixir must drop by ~the card's cost
             confirmed = None
             if cost is not None:
-                after = self.wait_snapshot_after(self._fresh_after, 1.5)
-                confirmed = after.t >= self._fresh_after and after.elixir <= snap.elixir - cost + 0.6
+                after = self.wait_snapshot_after(self._fresh_after, CONFIRM_TIMEOUT_S)
+                confirmed = after.t >= self._fresh_after and after.elixir <= snap.elixir - cost + CONFIRM_TOLERANCE
                 if not confirmed:
                     detail += " [not confirmed on screen]"
             lat = {
@@ -558,6 +582,9 @@ class Controller:
         rec = {"id": job.id, "group": job.group, "desc": job.cmd.describe(), "status": status,
                "detail": detail, "card": card.name if card else None, "latency": latency, **extra}
         self.history.append(rec)
+        if len(self.history) > HISTORY_MAX:
+            del self.history[:len(self.history) - HISTORY_MAX // 2]
+        self._n_finished += 1
         if status in ("done", "unconfirmed") and card is not None and "tx" in extra:
             lat = latency or {}
             self.match.play(Play(time.perf_counter(), card.name, self.card_cost(card) or 0, extra["tx"], extra["ty"],
@@ -593,6 +620,7 @@ class Controller:
                 return
 
     def set_result(self, result: int, source: str = "you") -> None:
+        """Label the last saved match as won (1) or lost (0) for the win model."""
         rec = label_last(result)
         if rec:
             self.log(f"match labelled {'won' if result else 'lost'} ({source})")
@@ -604,6 +632,7 @@ class Controller:
             self.match.set_phase("home")
 
     def start_battle(self) -> None:
+        """Tap the home-screen Battle button (unless a battle is already on screen)."""
         snap = self.snap
         hand_up = sum(1 for s in snap.hand if s.card) >= 3
         if self.match.phase == "battle" and hand_up:
@@ -624,13 +653,14 @@ class Controller:
         """Block until every submitted job has finished (used by tests/CLI)."""
         deadline = time.perf_counter() + timeout
         while time.perf_counter() < deadline:
-            if len(self.history) >= self._n_submitted:
+            if self._n_finished >= self._n_submitted:
                 return True
             time.sleep(0.02)
         return False
 
 
 def encode_jpeg(frame: np.ndarray, max_h: int = 640) -> bytes:
+    """Downscale to at most ``max_h`` rows and JPEG-encode (overlay preview)."""
     h, w = frame.shape[:2]
     if h > max_h:
         frame = cv2.resize(frame, (int(w * max_h / h), max_h), interpolation=cv2.INTER_AREA)

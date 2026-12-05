@@ -11,12 +11,21 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import threading
 
 import numpy as np
 
 
+ADB_INSTALL_HINT = {
+    "darwin": "brew install android-platform-tools",
+    "win32": "winget install Google.PlatformTools",
+}.get(sys.platform, "install the Android platform-tools package")
+
+
 class Device:
+    """A screen we can capture and tap (phone, desktop window or simulator)."""
+
     name = "device"
 
     def screenshot(self) -> np.ndarray:  # BGR uint8
@@ -36,11 +45,13 @@ class Device:
 
 # --------------------------------------------------------------------- ADB
 class AdbDevice(Device):
+    """Android over ADB: raw screencap for frames, one persistent shell for taps."""
+
     name = "adb"
 
     def __init__(self, serial: str | None = None):
         if not shutil.which("adb"):
-            raise RuntimeError("adb not found - install Android platform-tools (brew install android-platform-tools)")
+            raise RuntimeError(f"adb not found - install Android platform-tools ({ADB_INSTALL_HINT})")
         self.base = ["adb"] + (["-s", serial] if serial else [])
         devices = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10).stdout
         lines = [l for l in devices.splitlines()[1:] if l.strip().endswith("device")]
@@ -48,12 +59,30 @@ class AdbDevice(Device):
             raise RuntimeError("no ADB device connected - enable USB debugging and run `adb devices`")
         if serial is None and len(lines) > 1:
             raise RuntimeError("several ADB devices connected - set adb_serial in config.json")
+        self._lock = threading.Lock()
+        self._shell = self._open_shell()
+
+    def _open_shell(self) -> subprocess.Popen:
         # one persistent shell keeps tap latency low (no process spawn per tap)
-        self._shell = subprocess.Popen(
+        return subprocess.Popen(
             self.base + ["shell"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, text=True, bufsize=1,
         )
-        self._lock = threading.Lock()
+
+    def _send(self, line: str) -> None:
+        """Write one shell command; if adb dropped (cable wiggle), reopen once and retry."""
+        with self._lock:
+            for attempt in (1, 2):
+                try:
+                    if self._shell.poll() is not None:
+                        raise BrokenPipeError("adb shell exited")
+                    self._shell.stdin.write(line + "\n")
+                    self._shell.stdin.flush()
+                    return
+                except OSError:  # BrokenPipeError is an OSError
+                    if attempt == 2:
+                        raise RuntimeError("lost the ADB connection - check the cable and `adb devices`")
+                    self._shell = self._open_shell()
 
     def screenshot(self) -> np.ndarray:
         # raw RGBA is much faster than PNG (no on-device compression)
@@ -69,21 +98,17 @@ class AdbDevice(Device):
         return np.ascontiguousarray(rgba[..., 2::-1])  # RGBA -> BGR
 
     def tap(self, x: int, y: int) -> None:
-        with self._lock:
-            self._shell.stdin.write(f"input tap {int(x)} {int(y)}\n")
-            self._shell.stdin.flush()
+        self._send(f"input tap {int(x)} {int(y)}")
 
     def drag(self, x0, y0, x1, y1, duration_s=0.15) -> None:
-        with self._lock:
-            self._shell.stdin.write(f"input swipe {int(x0)} {int(y0)} {int(x1)} {int(y1)} {int(duration_s * 1000)}\n")
-            self._shell.stdin.flush()
+        self._send(f"input swipe {int(x0)} {int(y0)} {int(x1)} {int(y1)} {int(duration_s * 1000)}")
 
     def close(self) -> None:
         try:
             self._shell.stdin.write("exit\n")
             self._shell.stdin.flush()
             self._shell.wait(timeout=2)
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired):
             self._shell.kill()
 
 
@@ -103,7 +128,7 @@ class WindowDevice(Device):
         import pyautogui
 
         pyautogui.PAUSE = 0
-        pyautogui.FAILSAFE = True  # slam the mouse into a corner to abort
+        pyautogui.FAILSAFE = True  # slam the mouse into a screen corner to stop all clicks (safety stop)
         self._pg = pyautogui
         self._mss_factory = mss.mss
         self._local = threading.local()
@@ -191,12 +216,14 @@ def accessibility_ok() -> bool:
         lib = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
         lib.AXIsProcessTrusted.restype = ctypes.c_bool
         return bool(lib.AXIsProcessTrusted())
-    except Exception:
+    except (OSError, AttributeError):  # framework missing or symbol renamed
         return True
 
 
 # --------------------------------------------------------------------- sim
 class SimDevice(Device):
+    """The built-in simulated match."""
+
     name = "sim"
 
     def __init__(self, sim=None):
@@ -212,6 +239,7 @@ class SimDevice(Device):
 
 
 def open_device(cfg) -> Device:
+    """The device selected by ``cfg.backend``."""
     if cfg.backend == "adb":
         return AdbDevice(cfg.adb_serial)
     if cfg.backend == "window":

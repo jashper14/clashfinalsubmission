@@ -9,3 +9,9 @@ hand_capture.png
 .DS_Store
 history.json
 matches.json
+.env
+*.wav
+*.log
+dist/
+build/
+*.egg-info/

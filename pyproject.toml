@@ -1,0 +1,44 @@
+[project]
+name = "crvc"
+version = "1.1.0"
+description = "Offline voice-to-action controller for Clash Royale (accessibility, streaming, hands-free play)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.24,<3",
+    "opencv-python>=4.8,<6",
+    "vosk>=0.3.45,<0.4",
+    "sounddevice>=0.4.6,<0.6",
+    "mss>=9.0,<11",
+    "pyautogui>=0.9.54,<0.10",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0", "ruff>=0.5"]
+
+[project.scripts]
+crvc = "crvc.__main__:main"
+
+[tool.setuptools]
+packages = ["crvc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["models", "templates"]
+
+[tool.ruff.lint]
+# pyflakes (unused imports/variables, undefined names) + syntax/statement errors.
+# Long lines are allowed: the overlay page is one embedded HTML string.
+select = ["F", "E4", "E7", "E9"]
+ignore = ["E731", "E741"]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+warn_unused_ignores = true

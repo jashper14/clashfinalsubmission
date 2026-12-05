@@ -1,16 +1,15 @@
 """Real audio -> offline ASR -> controller -> simulated game.
 
-Uses macOS `say` to synthesize speech; skipped where that or the Vosk model
-is unavailable.
+Synthesizes speech offline (macOS `say` or the Windows speech synthesizer);
+skipped where neither or the Vosk model is available.
 """
 
-import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from crvc.config import DEFAULT_MODEL_DIR, Config
+from crvc import tts
 from crvc.controller import Controller, EventBus
 from crvc.devices import SimDevice
 from crvc.parser import grammar_phrases
@@ -18,8 +17,8 @@ from crvc.sim import Simulator
 from crvc.vision import HandReader
 
 pytestmark = pytest.mark.skipif(
-    not shutil.which("say") or not Path(DEFAULT_MODEL_DIR).exists(),
-    reason="needs macOS `say` and the Vosk model (python -m crvc download-model)",
+    not tts.available() or not Path(DEFAULT_MODEL_DIR).exists(),
+    reason="needs an offline speech synthesizer and the Vosk model (python -m crvc download-model)",
 )
 
 
@@ -31,9 +30,7 @@ def recognizer():
 
 
 def _say(tmp_path, text) -> str:
-    out = tmp_path / "u.wav"
-    subprocess.run(["say", "-o", str(out), "--data-format=LEI16@16000", f"[[slnc 300]] {text}"], check=True)
-    return str(out)
+    return str(tts.speak_to_wav(text, tmp_path / "u.wav"))
 
 
 def _controller(tmp_path):

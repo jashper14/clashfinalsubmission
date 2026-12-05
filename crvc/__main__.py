@@ -9,7 +9,7 @@
   deck NAMES      set your 8-card deck by hand, e.g. deck "hog, valk, fireball, ..."
   coach           load deck + match history from your profile, suggest a cheaper deck
   mic-setup       measure hall noise and your voice so other voices are ignored
-  bench           measured accuracy + reaction time (synthesized speech, simulator)
+  bench           measured accuracy + reaction time (synthesized speech, simulator; --noise adds crowd noise)
   demo            hands-free scripted match in the simulator with the overlay
   download-model  fetch the offline Vosk speech model (~40 MB)
   doctor          check that everything is set up
@@ -21,10 +21,9 @@ import argparse
 import sys
 import threading
 import time
-import webbrowser
 from pathlib import Path
 
-from .config import ROOT, Config, Layout
+from .config import ROOT, SLOW_SPEECH_PAUSE_S, Config, ConfigError, Layout
 
 
 def templates_dir(cfg: Config) -> Path:
@@ -45,10 +44,15 @@ def deck_cards(cfg: Config):
 
 
 def _cfg(args) -> Config:
+    """Config from --config (or config.json) with command-line overrides applied."""
     cfg = Config.load(args.config)
     if getattr(args, "backend", None):
         cfg.backend = args.backend
-    return cfg
+    if getattr(args, "slow_speech", False):
+        cfg.stable_partial_s = max(cfg.stable_partial_s, SLOW_SPEECH_PAUSE_S)
+    if getattr(args, "pause", None) is not None:
+        cfg.stable_partial_s = args.pause
+    return cfg.validate()
 
 
 # ---------------------------------------------------------------- run
@@ -62,6 +66,7 @@ def seed_sim_templates(cfg: Config, sim) -> None:
 
 
 def build(cfg: Config, verbose=True, enemy_every_s=None):
+    """Controller wired to the configured device (or a fresh simulator)."""
     from .controller import Controller, EventBus
     from .devices import SimDevice, open_device
     from .vision import HandReader
@@ -69,6 +74,7 @@ def build(cfg: Config, verbose=True, enemy_every_s=None):
     if cfg.backend == "sim":
         from .sim import Simulator
 
+        cfg.layout = None  # a phone/window calibration does not fit the simulator's screen
         sim = Simulator(deck=cfg.deck or None, enemy_every_s=enemy_every_s)
         cfg.deck = [c.name for c in sim.deck]
         device = SimDevice(sim)
@@ -79,28 +85,34 @@ def build(cfg: Config, verbose=True, enemy_every_s=None):
     return Controller(cfg, device, reader, EventBus(), verbose=verbose)
 
 
+def _setup_warnings(cfg: Config, ctrl) -> list[str]:
+    """Things that make a real match unreliable, with the command that fixes each."""
+    out = []
+    if len(cfg.deck) != 8:
+        out.append("YOUR DECK IS NOT SET. Voice accuracy is much lower. Run `python -m crvc coach` or `python -m crvc deck ...`")
+    if cfg.backend == "sim":
+        return out
+    if cfg.voice_db is None:
+        out.append("Microphone not set up: other people's voices may play your cards. Run `python -m crvc mic-setup`")
+    if not ctrl.hand.templates:
+        out.append("No card templates yet. Run `python -m crvc learn` during a match, or say "
+                   "\"slot one is <card>\" for each slot while playing.")
+    if cfg.layout is None:
+        out.append("Not calibrated - using default layout. Run `python -m crvc calibrate` for accuracy.")
+    return out
+
+
 def cmd_run(args) -> int:
-    from .overlay import serve
+    from .overlay import start_overlay
     from .parser import grammar_phrases
 
     cfg = _cfg(args)
     ctrl = build(cfg, enemy_every_s=12.0)
-    if len(cfg.deck) != 8:
-        print("! YOUR DECK IS NOT SET. Voice accuracy is much lower. Run `python -m crvc coach` or `python -m crvc deck ...`")
-    if cfg.backend != "sim" and cfg.voice_db is None:
-        print("! Microphone not set up: other people's voices may play your cards. Run `python -m crvc mic-setup`")
-    if cfg.backend != "sim" and not ctrl.hand.templates:
-        print("! No card templates yet. Run `python -m crvc learn` during a match, or say "
-              "\"slot one is <card>\" for each slot while playing.")
-    if cfg.backend != "sim" and cfg.layout is None:
-        print("! Not calibrated - using default layout. Run `python -m crvc calibrate` for accuracy.")
+    for w in _setup_warnings(cfg, ctrl):
+        print("! " + w)
     ctrl.start()
-    port = args.port or cfg.overlay_port
-    server = serve(ctrl, port)
-    url = f"http://127.0.0.1:{server.server_address[1]}/"
-    print(f"Overlay: {url}   (OBS: add as Browser Source, append ?transparent)")
-    if not args.no_browser:
-        webbrowser.open(url)
+    server, _ = start_overlay(ctrl, args.port or cfg.overlay_port, not args.no_browser,
+                              "   (OBS: add as Browser Source, append ?transparent)")
 
     mic = None
     mic_lock = threading.Lock()
@@ -110,8 +122,16 @@ def cmd_run(args) -> int:
             from .speech import MicListener, Recognizer
 
             rec = Recognizer(cfg.vosk_model, grammar_phrases(deck_cards(cfg), cfg.macros))
-        except Exception as e:
+        except (OSError, ImportError, RuntimeError) as e:  # model missing, vosk not installed
             print(f"! Voice disabled: {e}")
+
+    def mic_failed(msg: str) -> None:
+        nonlocal mic
+        with mic_lock:
+            mic = None
+        ctrl.mic_live = False
+        ctrl.bus.emit("mic", on=False, error=msg)
+        print(f"! {msg}. Check the microphone, then press Enter or 'Next battle' to retry.")
 
     def mic_on() -> None:
         nonlocal mic
@@ -124,6 +144,7 @@ def cmd_run(args) -> int:
                 on_partial=ctrl.submit_partial,
                 device=args.mic,
                 voice_db=cfg.voice_db,
+                on_error=mic_failed,
             )
             mic.start()
             ctrl.mic_live = True
@@ -153,8 +174,9 @@ def cmd_run(args) -> int:
             if not line:
                 while True:
                     time.sleep(3600)
-            if not line.strip() and ctrl.match.phase == "over":
+            if not line.strip() and (ctrl.match.phase == "over" or (rec is not None and mic is None)):
                 ctrl.home()
+                mic_on()
             elif line.strip():
                 ctrl.submit_text(line.strip())
     except KeyboardInterrupt:
@@ -546,7 +568,10 @@ def cmd_doctor(args) -> int:
     ok &= model.exists()
     print(f"[info] backend = {cfg.backend}; calibrated = {cfg.layout is not None}")
     if shutil.which("adb"):
-        out = subprocess.run(["adb", "devices"], capture_output=True, text=True).stdout.strip()
+        try:
+            out = subprocess.run(["adb", "devices"], capture_output=True, text=True, timeout=10).stdout.strip()
+        except subprocess.TimeoutExpired:
+            out = "adb did not answer within 10 s"
         print("[info] adb devices:\n       " + out.replace("\n", "\n       "))
     else:
         print("[info] adb not installed (only needed for the adb backend)")
@@ -578,21 +603,19 @@ SCRIPT = [  # (spoken line, expected [(card, placement label)])
 
 
 def _speak_to_wav(text: str, out: Path) -> Path:
-    import shutil
-    import subprocess
+    from . import tts
 
-    if not shutil.which("say"):
-        raise SystemExit("bench/demo synthesize speech with macOS `say`; on other systems use `run` and speak.")
-    subprocess.run(["say", "-o", str(out), "--data-format=LEI16@16000", f"[[slnc 300]] {text}"], check=True)
-    return out
+    if not tts.available():
+        raise SystemExit("bench/demo need an offline speech synthesizer (macOS `say` or Windows); use `run` and speak.")
+    return tts.speak_to_wav(text, out)
 
 
 def run_script(ctrl, rec, script, realtime=True, play_audio=False, gap_s=0.0, out=print):
     """Speak each line through the live decoder into the simulator and grade it."""
     import statistics
-    import subprocess
     import tempfile
 
+    from . import tts
     from .speech import stream_wav
 
     sim = ctrl.device.sim
@@ -604,7 +627,7 @@ def run_script(ctrl, rec, script, realtime=True, play_audio=False, gap_s=0.0, ou
             ctrl.wait_snapshot_after(time.perf_counter() + 0.05, 1.0)
             n0, p0 = len(ctrl.history), len(sim.played)
             heard = []
-            player = subprocess.Popen(["afplay", str(wav)]) if play_audio else None
+            player = tts.play(wav) if play_audio else None
 
             def final(u):
                 heard.append(u.text)
@@ -655,6 +678,13 @@ def _sim_controller(cfg, verbose):
 
 def cmd_bench(args) -> int:
     cfg = _cfg(args)
+    if args.noise:
+        from .benchmark import run
+        from .sim import DEFAULT_DECK
+
+        print("Noise benchmark: synthesized voices + synthetic crowd noise -> noise gate -> offline ASR -> parser\n")
+        scores = run(cfg.vosk_model, cfg.deck if len(cfg.deck) == 8 else DEFAULT_DECK)
+        return 0 if scores["cards"][0] >= 0.9 else 1
     cfg.deck = []  # the simulator's default deck
     ctrl, rec = _sim_controller(cfg, verbose=False)
     print("Benchmark: synthesized speech streamed in real time -> offline ASR -> controller -> simulated match\n")
@@ -666,17 +696,12 @@ def cmd_bench(args) -> int:
 
 
 def cmd_demo(args) -> int:
-    from .overlay import serve
+    from .overlay import start_overlay
 
     cfg = _cfg(args)
     cfg.deck = []
     ctrl, rec = _sim_controller(cfg, verbose=True)
-    port = args.port or cfg.overlay_port
-    server = serve(ctrl, port)
-    url = f"http://127.0.0.1:{server.server_address[1]}/"
-    print(f"Overlay: {url}")
-    if not args.no_browser:
-        webbrowser.open(url)
+    server, _ = start_overlay(ctrl, args.port or cfg.overlay_port, not args.no_browser)
     time.sleep(args.delay)
     try:
         run_script(ctrl, rec, SCRIPT, realtime=True, play_audio=not args.silent, gap_s=1.2)
@@ -693,7 +718,7 @@ def cmd_demo(args) -> int:
 
 
 def cmd_zone_demo(args) -> int:
-    from .overlay import serve
+    from .overlay import start_overlay
     from .sim import ZONE_DEMO
 
     cfg = _cfg(args)
@@ -702,11 +727,7 @@ def cmd_zone_demo(args) -> int:
     ctrl = build(cfg, verbose=True)
     ctrl.start()
     ctrl.wait_snapshot_after(0, 2.0)
-    server = serve(ctrl, args.port or cfg.overlay_port)
-    url = f"http://127.0.0.1:{server.server_address[1]}/"
-    print(f"Overlay: {url}")
-    if not args.no_browser:
-        webbrowser.open(url)
+    server, _ = start_overlay(ctrl, args.port or cfg.overlay_port, not args.no_browser)
     time.sleep(args.delay)
     try:
         for text in ZONE_DEMO:
@@ -739,6 +760,10 @@ def main(argv=None) -> int:
     r.add_argument("--mic", default=None, help="input device name or index")
     r.add_argument("--no-voice", action="store_true", help="typed commands only")
     r.add_argument("--no-browser", action="store_true")
+    r.add_argument("--slow-speech", action="store_true",
+                   help=f"wait {SLOW_SPEECH_PAUSE_S:g} s for the next word before acting on a pause (slower or impaired speech)")
+    r.add_argument("--pause", type=float, default=None, metavar="SECONDS",
+                   help="exact pause that counts as the end of a command (default 0.3)")
     r.set_defaults(func=cmd_run)
 
     c = sub.add_parser("calibrate")
@@ -772,7 +797,9 @@ def main(argv=None) -> int:
     ms.add_argument("--mic", default=None)
     ms.set_defaults(func=cmd_mic_setup)
 
-    sub.add_parser("bench", help="measure accuracy + latency with synthesized speech").set_defaults(func=cmd_bench)
+    b = sub.add_parser("bench", help="measure accuracy + latency with synthesized speech")
+    b.add_argument("--noise", action="store_true", help="voice accuracy at several crowd-noise levels instead")
+    b.set_defaults(func=cmd_bench)
     d = sub.add_parser("demo", help="hands-free scripted match in the simulator, with overlay")
     d.add_argument("--port", type=int)
     d.add_argument("--no-browser", action="store_true")
@@ -795,6 +822,9 @@ def main(argv=None) -> int:
         args.mic = int(args.mic)
     try:
         return args.func(args)
+    except ConfigError as e:
+        print(f"! config problem: {e}", file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
         print("\nstopped.")
         return 130

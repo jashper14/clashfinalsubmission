@@ -22,6 +22,8 @@ import numpy as np
 
 SAMPLE_RATE = 16000
 BLOCK = 800  # 50 ms of audio per callback
+VOICE_MARGIN_DB = 6.0  # the gate passes sound at most this much quieter than your measured voice
+ENDPOINT_DELAYS = (5.0, 0.3, 10.0)  # Vosk end-of-speech timing: shorter = faster reactions
 
 MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
 
@@ -56,6 +58,7 @@ def build_grammar(model, phrases: list[str]) -> tuple[list[str], list[str]]:
 
 
 def block_db(x: np.ndarray) -> float:
+    """Loudness of a block of float samples (-1..1) in dB full scale."""
     return float(10 * np.log10(np.mean(x * x) + 1e-9))
 
 
@@ -70,7 +73,7 @@ class NoiseGate:
     HANGOVER = 8
     HISTORY = 160
 
-    def __init__(self, voice_db: float | None = None, open_db: float = 4.0, below_voice_db: float = 8.0):
+    def __init__(self, voice_db: float | None = None, open_db: float = 4.0, below_voice_db: float = VOICE_MARGIN_DB):
         self.open_db = open_db
         self.min_db = -60.0 if voice_db is None else voice_db - below_voice_db
         self.levels: deque[float] = deque(maxlen=self.HISTORY)
@@ -98,6 +101,8 @@ class NoiseGate:
 
 
 class Recognizer:
+    """Loads the Vosk model once and builds recognizers limited to ``phrases``."""
+
     def __init__(self, model_dir: str, phrases: list[str]):
         import vosk
 
@@ -106,13 +111,11 @@ class Recognizer:
         self._vosk = vosk
 
     def new(self):
+        """A fresh streaming recognizer (one per microphone session or WAV file)."""
         rec = self._vosk.KaldiRecognizer(self.model, SAMPLE_RATE, json.dumps(self.grammar))
         rec.SetWords(True)
-        # Shorter end-of-speech detection = faster reactions (newer Vosk only)
-        try:
-            rec.SetEndpointerDelays(5.0, 0.3, 10.0)
-        except Exception:
-            pass
+        if hasattr(rec, "SetEndpointerDelays"):  # newer Vosk only
+            rec.SetEndpointerDelays(*ENDPOINT_DELAYS)
         return rec
 
 
@@ -176,17 +179,23 @@ class StreamDecoder:
 
 
 class MicListener:
-    """Streams the microphone into Vosk on a background thread."""
+    """Streams the microphone into Vosk on a background thread.
+
+    If the microphone cannot be opened (unplugged, busy, no permission) the
+    thread does not die silently: ``error`` is set and ``on_error`` is called
+    with a readable message, so the overlay can show it."""
 
     def __init__(self, recognizer: Recognizer, on_utterance: Callable[[Utterance], None],
                  on_partial: Callable[[str, int], None] | None = None, device=None,
-                 voice_db: float | None = None):
-        self.gate = NoiseGate(voice_db, below_voice_db=6.0)
+                 voice_db: float | None = None, on_error: Callable[[str], None] | None = None):
+        self.gate = NoiseGate(voice_db)
         self.recognizer = recognizer
         self.on_utterance = on_utterance
         self.on_partial = on_partial
+        self.on_error = on_error
         self.device = device
-        self._q: queue.Queue[bytes] = queue.Queue()
+        self.error: str | None = None
+        self._q: queue.Queue[bytes] = queue.Queue(maxsize=200)  # 10 s of audio at most
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.muted = False
@@ -200,26 +209,38 @@ class MicListener:
         if self._thread:
             self._thread.join(timeout=2)
 
+    @property
+    def alive(self) -> bool:
+        return bool(self._thread and self._thread.is_alive())
+
     def _run(self) -> None:
-        import sounddevice as sd
+        try:
+            import sounddevice as sd
 
-        dec = StreamDecoder(self.recognizer, self.on_utterance, self.on_partial)
+            dec = StreamDecoder(self.recognizer, self.on_utterance, self.on_partial)
 
-        def cb(indata, frames, t, status):
-            self._q.put(bytes(indata))
-
-        with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCK, dtype="int16",
-                               channels=1, callback=cb, device=self.device):
-            while not self._stop.is_set():
+            def cb(indata, frames, t, status):
                 try:
-                    data = self._q.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-                if self.muted:
-                    continue
-                data = self.gate.process(data)
-                if data:
-                    dec.feed(data)
+                    self._q.put_nowait(bytes(indata))
+                except queue.Full:  # decoder fell behind: drop audio rather than lag further
+                    pass
+
+            with sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCK, dtype="int16",
+                                   channels=1, callback=cb, device=self.device):
+                while not self._stop.is_set():
+                    try:
+                        data = self._q.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+                    if self.muted:
+                        continue
+                    data = self.gate.process(data)
+                    if data:
+                        dec.feed(data)
+        except Exception as e:  # sounddevice raises PortAudioError, OSError, ValueError...
+            self.error = f"microphone unavailable: {e}"
+            if self.on_error:
+                self.on_error(self.error)
 
 
 def record_levels(seconds: float, device=None) -> np.ndarray:
@@ -262,6 +283,7 @@ def transcribe_wav(recognizer: Recognizer, path: str) -> list[Utterance]:
 
 
 def download_model(dest_dir: Path) -> Path:
+    """Download and unpack the small English Vosk model into ``dest_dir`` (once)."""
     import io
     import urllib.request
     import zipfile
@@ -271,7 +293,7 @@ def download_model(dest_dir: Path) -> Path:
     if target.exists():
         return target
     print(f"Downloading {MODEL_URL} (~40 MB)...")
-    with urllib.request.urlopen(MODEL_URL) as r:
+    with urllib.request.urlopen(MODEL_URL, timeout=60) as r:
         data = r.read()
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         z.extractall(dest_dir)

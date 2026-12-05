@@ -9,6 +9,7 @@ size, coordinates are rescaled proportionally.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -29,8 +30,14 @@ DEFAULT_LAYOUT = {
 }
 
 
+class ConfigError(ValueError):
+    """config.json has a value the controller cannot use."""
+
+
 @dataclass
 class Layout:
+    """Pixel positions of the arena grid, hand slots and elixir bar for one screen size."""
+
     width: int
     height: int
     arena: list[float]
@@ -40,6 +47,7 @@ class Layout:
 
     @classmethod
     def default_for(cls, width: int, height: int) -> "Layout":
+        """Starting-point layout for a portrait 9:16 screen of this size."""
         d = DEFAULT_LAYOUT
         a = d["arena"]
         return cls(
@@ -80,8 +88,30 @@ class Layout:
         return x0, y0, x1, y1
 
 
+BACKENDS = ("sim", "adb", "window")
+TAP_MODES = ("tap", "drag")
+# (min, max) for numeric settings; out-of-range values are rejected with a clear message
+RANGES: dict[str, tuple[float, float]] = {
+    "stable_partial_s": (0.05, 3.0),
+    "elixir_wait_s": (0.0, 60.0),
+    "settle_s": (0.0, 2.0),
+    "elixir_margin": (0.0, 2.0),
+    "match_threshold": (0.1, 0.99),
+    "poll_interval_s": (0.0, 1.0),
+    "overlay_port": (1024, 65535),
+    "drag_hold_s": (0.0, 2.0),
+    "drag_move_s": (0.0, 3.0),
+    "drag_drop_s": (0.0, 2.0),
+    "tap_delay_s": (0.0, 1.0),
+    "voice_db": (-120.0, 0.0),
+}
+SLOW_SPEECH_PAUSE_S = 0.8  # --slow-speech: wait this long for the next word before acting
+
+
 @dataclass
 class Config:
+    """All settings, loaded from config.json (unknown keys are ignored)."""
+
     backend: str = "sim"  # sim | adb | window
     adb_serial: str | None = None
     window_region: list[int] | None = None  # [left, top, width, height] in screen pixels
@@ -113,24 +143,68 @@ class Config:
     # ----------------------------------------------------------------- io
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Config":
+        """Read and validate config.json; a missing file gives the defaults."""
         path = Path(path or DEFAULT_CONFIG_PATH)
         if not path.exists():
             return cls()
-        data = json.loads(path.read_text())
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise ConfigError(f"{path} is not valid JSON: {e}") from e
+        if not isinstance(data, dict):
+            raise ConfigError(f"{path} must contain a JSON object")
         layout = data.pop("layout", None)
         known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
         cfg = cls(**known)
         if layout:
-            cfg.layout = Layout(**layout)
+            try:
+                cfg.layout = Layout(**layout)
+            except TypeError as e:
+                raise ConfigError(f"layout in {path} is incomplete: {e}") from e
+        cfg.validate()
         return cfg
 
+    def validate(self) -> "Config":
+        """Raise ConfigError naming the first unusable setting."""
+        if self.backend not in BACKENDS:
+            raise ConfigError(f"backend must be one of {BACKENDS}, not {self.backend!r}")
+        if self.tap_mode not in TAP_MODES:
+            raise ConfigError(f"tap_mode must be one of {TAP_MODES}, not {self.tap_mode!r}")
+        for name, (lo, hi) in RANGES.items():
+            v = getattr(self, name)
+            if v is None and name == "voice_db":
+                continue
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+                raise ConfigError(f"{name} must be a number from {lo:g} to {hi:g}, not {v!r}")
+        if not isinstance(self.deck, list) or not all(isinstance(c, str) for c in self.deck):
+            raise ConfigError("deck must be a list of card names")
+        if not isinstance(self.macros, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                                        for k, v in self.macros.items()):
+            raise ConfigError("macros must map spoken phrases to command text")
+        bb = self.battle_button
+        if not (isinstance(bb, list) and len(bb) == 2 and all(isinstance(v, (int, float)) and 0 <= v <= 1 for v in bb)):
+            raise ConfigError("battle_button must be [x, y] fractions of the screen, each from 0 to 1")
+        wr = self.window_region
+        if wr is not None and not (isinstance(wr, list) and len(wr) == 4 and all(isinstance(v, int) for v in wr)
+                                   and wr[2] > 0 and wr[3] > 0):
+            raise ConfigError("window_region must be [left, top, width, height] in whole pixels")
+        if self.cr_api_base and not self.cr_api_base.startswith("https://"):
+            raise ConfigError("cr_api_base must be an https:// URL (it carries your API token)")
+        return self
+
     def save(self, path: str | Path | None = None) -> Path:
+        """Write config.json (owner-only permissions where the OS supports it)."""
         path = Path(path or DEFAULT_CONFIG_PATH)
         data = asdict(self)
-        path.write_text(json.dumps(data, indent=2))
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        try:
+            os.chmod(path, 0o600)  # it may hold an API token
+        except OSError:
+            pass
         return path
 
     def layout_for(self, width: int, height: int) -> Layout:
+        """The calibrated layout scaled to this screenshot size (or the default)."""
         if self.layout is None:
             return Layout.default_for(width, height)
         return self.layout.scaled_to(width, height)

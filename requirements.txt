@@ -1,7 +1,8 @@
-numpy>=1.24
-opencv-python>=4.8
-vosk>=0.3.45
-sounddevice>=0.4.6
-mss>=9.0
-pyautogui>=0.9.54
-pytest>=7.0
+# Runtime dependencies (tested versions are pinned in requirements-lock.txt).
+# Upper bounds stop a future major release from breaking a demo machine.
+numpy>=1.24,<3
+opencv-python>=4.8,<6
+vosk>=0.3.45,<0.4
+sounddevice>=0.4.6,<0.6
+mss>=9.0,<11
+pyautogui>=0.9.54,<0.10
