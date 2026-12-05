@@ -26,6 +26,13 @@ LEFT_X = 3.5
 RIGHT_X = 14.5
 MID_X = 9.0
 
+# lane zones: "left attack", "right defence" (rows in tile space, 0 = enemy back wall)
+ZONE_FEATURES = ("attack", "defence")
+ZONE_TROOP_ATTACK_TY = 18.5  # one row behind the bridge tile, still on our side
+ZONE_TROOP_DEFENCE_TY = 23.5  # just in front of our princess tower
+ZONE_SPELL_ATTACK_TY = 6.5  # the enemy princess tower
+ZONE_SPELL_DEFENCE_TY = 20.5  # over our half of the lane, where pushes are met
+
 
 @dataclass(frozen=True)
 class LocationSpec:
@@ -109,6 +116,12 @@ def resolve(spec: LocationSpec, card: Card | None) -> Target:
             tx, ty = MID_X, 31.5  # behind my king
     elif spec.feature == "front":
         tx, ty = lat_x, 21.5
+    elif spec.feature in ZONE_FEATURES:
+        if spec.feature == "attack":
+            ty = ZONE_SPELL_ATTACK_TY if spell else ZONE_TROOP_ATTACK_TY
+        else:
+            ty = ZONE_SPELL_DEFENCE_TY if spell else ZONE_TROOP_DEFENCE_TY
+        tx = lat_x
     else:  # middle
         tx, ty = lat_x if spec.lateral in ("left", "right") else MID_X, 22.0
         if spec.lateral in ("left", "right"):

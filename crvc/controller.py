@@ -21,12 +21,16 @@ import numpy as np
 
 from .advisor import Advice, Threat, advise, find_threats
 from .arena import LEFT_X, RIGHT_X, resolve
+from .arena import ROWS, ZONE_FEATURES
+from .parser import awaits_zone_word
 from .cards import Card
 from .coach import load_history, suggest_deck
 from .config import Config, Layout
 from .devices import Device
 from .parser import Command, CommandParser
 from .vision import ElixirReader, HandReader, HandSlot, crop
+
+ZONE_WAIT_S = 0.4  # extra pause after "card left" so "attack" / "defence" can still follow
 
 
 @dataclass
@@ -292,7 +296,8 @@ class Controller:
                 continue
             with self._partial_lock:
                 lp = self._last_partial
-                if not lp or time.perf_counter() - lp[2] < self.cfg.stable_partial_s:
+                wait = self.cfg.stable_partial_s + (ZONE_WAIT_S if lp and awaits_zone_word(lp[0]) else 0.0)
+                if not lp or time.perf_counter() - lp[2] < wait:
                     continue
                 self._last_partial = None
                 if lp[1] in self._finalized:
@@ -510,6 +515,9 @@ class Controller:
             self.taps.append({"t": time.time(), "x": px, "y": py, "slot": slot, "label": card.name if card else f"slot {slot + 1}"})
             del self.taps[:-12]
             detail = f"slot {slot + 1} -> ({px},{py})" + (" [clamped to your side]" if target.clamped else "")
+            if cmd.location.feature in ZONE_FEATURES:
+                self.bus.emit("zone", card=card.name if card else None, zone=target.label,
+                              tile=[int(target.tx) + 1, ROWS - int(target.ty)])
             # confirm the game accepted it: elixir must drop by ~the card's cost
             confirmed = None
             if cost is not None:

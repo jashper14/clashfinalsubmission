@@ -22,6 +22,8 @@ from .config import Layout
 
 DEFAULT_DECK = ["Valkyrie", "Fireball", "Hog Rider", "Musketeer", "The Log", "Ice Spirit", "Cannon", "Skeletons"]
 ELIXIR_PER_SEC = 1 / 2.8
+# one command per lane zone, all playable with DEFAULT_DECK
+ZONE_DEMO = ["valkyrie left attack", "musketeer right defence", "fireball right attack", "the log left defence"]
 
 
 @dataclass

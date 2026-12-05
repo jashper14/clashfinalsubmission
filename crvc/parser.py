@@ -59,6 +59,12 @@ ROLE_WORDS = {
 # a partial transcript ending in one of these holds a finished location
 TERMINAL_WORDS = {"bridge", "tower", "towers", "king", "middle", "center", "centre"}
 
+# lane zones; "left back" is not one: it already means behind the left tower
+ATTACK_WORDS = {"attack", "offence", "offense", "push"}
+DEFENCE_WORDS = {"defence", "defense", "defend"}
+ZONE_WORDS = ATTACK_WORDS | DEFENCE_WORDS
+TERMINAL_WORDS = TERMINAL_WORDS | ZONE_WORDS
+
 # words a player may say that carry no meaning for us (used for the ASR grammar)
 FILLER_WORDS = {
     "drop", "play", "put", "place", "cast", "deploy", "send", "use", "throw",
@@ -301,6 +307,9 @@ class CommandParser:
         return (best[0], best[1]) if best else None
 
     def _parse_location(self, toks: list[str]) -> LocationSpec | None:
+        zone = _zone_location(toks)
+        if zone:
+            return zone
         s = set(toks)
         owner = "own" if s & OWN_WORDS else ("enemy" if s & ENEMY_WORDS else None)
         lateral = None
@@ -345,6 +354,26 @@ _NON_CARD_WORDS = (
     | TILE_WORDS | SEPARATORS | CANCEL_WORDS | REPEAT_WORDS | set(NUMBER_WORDS)
     | PAUSE_WORDS | RESUME_WORDS | set(ROLE_WORDS) | SUGGEST_WORDS | CONFIRM_WORDS | set(THREAT_WORDS) | {"show", "deck"}
 )
+
+
+_NON_CARD_WORDS = _NON_CARD_WORDS | ZONE_WORDS
+
+
+def _zone_location(toks: list[str]) -> LocationSpec | None:
+    """'left attack' / 'defend right'; needs exactly one zone kind and one side."""
+    s = set(toks)
+    attack, defence = bool(s & ATTACK_WORDS), bool(s & DEFENCE_WORDS)
+    left, right = bool(s & LEFT_WORDS), bool(s & RIGHT_WORDS)
+    if attack == defence or left == right:
+        return None
+    owner = "own" if s & OWN_WORDS else ("enemy" if s & ENEMY_WORDS else None)
+    return LocationSpec("attack" if attack else "defence", "left" if left else "right", owner)
+
+
+def awaits_zone_word(text: str) -> bool:
+    """'valkyrie left' may still become 'valkyrie left attack'."""
+    toks = normalize_phrase(text).split()
+    return bool(toks) and toks[-1] in LEFT_WORDS | RIGHT_WORDS
 
 
 _DANGLING_WORDS = (FILLER_WORDS | OWN_WORDS | ENEMY_WORDS | TILE_WORDS | SLOT_WORDS
@@ -410,6 +439,9 @@ _SPOKEN_LOCATIONS = [
     "my left tower", "my right tower", "my king", "front left tower", "front right tower",
     "in front of the left tower", "in front of the right tower", "in front of the king",
 ]
+# "defense"/"offense" sound the same as these, and the parser accepts both spellings
+_SPOKEN_LOCATIONS += [f"{a} {b}" for side in ("left", "right") for a, b in (
+    (side, "attack"), ("attack", side), (side, "offence"), (side, "push"), (side, "defence"), ("defend", side))]
 _VERBS = ["drop", "play", "put", "place", "cast", "deploy", "send", "use", "throw"]
 _CONTROL_PHRASES = ["cancel", "stop", "again", "repeat", "pause", "resume", "suggest", "confirm", "show deck"] + [
     f"enemy {t} {side}" for t in THREAT_WORDS for side in ("left", "right")]

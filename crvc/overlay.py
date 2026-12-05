@@ -58,6 +58,7 @@ button{background:var(--blue);color:#06101f;border:0;border-radius:8px;padding:0
   <div class="panel" id="deckPanel" style="display:none"><h2>Suggested deck</h2><div id="deck"></div></div>
   <div class="panel"><h2>Heard</h2><div id="heard" class="heard">Say a command, e.g. "Valkyrie middle, then fireball right bridge"</div>
    <div id="partial" class="partial"></div>
+   <div id="zone" class="detail"></div>
    <div class="big"><div class="metric"><b id="react">-</b><span>reaction (speech end to tap)</span></div>
    <div class="metric"><b id="asr">-</b><span>speech recognition</span></div><div class="metric"><b id="decide">-</b><span>decide + tap</span></div></div>
    <form id="f"><input id="cmd" placeholder="Type a command (same grammar as voice)" autocomplete="off"><button>Send</button></form>
@@ -109,6 +110,7 @@ function connect(){
     else if(m.type==='deck'){$('deckPanel').style.display='block';
       $('deck').innerHTML=`<b>${m.deck.map(esc).join(', ')}</b><div class="detail">average elixir ${m.old_avg} \u2192 ${m.avg} | from ${m.battles} battles<br>${m.reasons.map(esc).join('<br>')}</div>`}
     else if(m.type==='job'){renderJob(m)}
+    else if(m.type==='zone'){$('zone').textContent=`zone: ${m.zone} → tile ${m.tile[0]},${m.tile[1]}${m.card?' ('+m.card+')':''}`}
     else if(m.type==='log'){const l=$('log');l.textContent=(m.msg+'\n'+l.textContent).slice(0,4000)}
     else if(m.type==='hello'){$('backend').textContent=m.backend}
     else if(m.type==='paused'){$('pausedPill').style.display=m.paused?'inline-block':'none'}

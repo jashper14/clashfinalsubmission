@@ -59,6 +59,8 @@ The overlay opens at http://127.0.0.1:8765. Talk, or type into the box.
 python -m crvc demo
 ```
 
+**Lane zones demo** (typed commands, works on any OS): `python -m crvc zone-demo`
+
 ## Before every battle in a noisy hall
 
 ```bash
@@ -115,6 +117,9 @@ For OBS, add a Browser Source with `http://127.0.0.1:8765/?transparent`.
 | `lightning their king`, `rocket their left tower` | spells default to **enemy** towers |
 | `zap my right tower`, `valkyrie front left tower` | your own side |
 | `golem behind the king`, `pekka back left` | back placements |
+| `valkyrie left attack`, `fireball right attack` | **lane zone, attack**: troops go just behind the bridge, spells and Miner hit the enemy princess tower |
+| `musketeer right defence`, `arrows defend left` | **lane zone, defence**: troops go in front of your princess tower, spells land over your half of that lane |
+| `attack left`, `left offence`, `left push`, `left defense`, `defend right` | same zones, other wordings (`left back` keeps its old meaning: behind the left tower) |
 | `musketeer tile 9 12` | exact tile: column 1–18 from the left, row 1–32 from your side |
 | `slot two at the back` | by hand position |
 | `spell their king`, `cheapest card left`, `tank back`, `building middle` | **role**: picks the right card from your current hand |

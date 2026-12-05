@@ -648,6 +648,42 @@ def cmd_demo(args) -> int:
 
 
 
+def cmd_zone_demo(args) -> int:
+    from .overlay import serve
+    from .sim import ZONE_DEMO
+
+    cfg = _cfg(args)
+    cfg.backend, cfg.deck, cfg.tap_delay_s = "sim", [], min(cfg.tap_delay_s, 0.02)
+    cfg.layout = None  # a phone calibration in config.json does not fit the simulator screen
+    ctrl = build(cfg, verbose=True)
+    ctrl.start()
+    ctrl.wait_snapshot_after(0, 2.0)
+    server = serve(ctrl, args.port or cfg.overlay_port)
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    print(f"Overlay: {url}")
+    if not args.no_browser:
+        webbrowser.open(url)
+    time.sleep(args.delay)
+    try:
+        for text in ZONE_DEMO:
+            ctrl.device.sim.set_elixir(10)
+            ctrl.wait_snapshot_after(time.perf_counter() + 0.05, 1.0)
+            ctrl.submit_text(text)
+            ctrl.wait_idle(10)
+            time.sleep(1.5)
+        if args.exit:
+            return 0
+        print("Zone demo finished - overlay stays up, Ctrl+C to quit.")
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ctrl.stop()
+        server.shutdown()
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="crvc", description="Clash Royale voice-to-action controller")
     ap.add_argument("--config", default=None, help="path to config.json")
@@ -696,6 +732,12 @@ def main(argv=None) -> int:
     d.add_argument("--silent", action="store_true", help="do not play the voice through the speakers")
     d.add_argument("--delay", type=float, default=3.0, help="seconds before the script starts")
     d.set_defaults(func=cmd_demo)
+    zd = sub.add_parser("zone-demo", help="play the four lane zones in the simulator, with overlay")
+    zd.add_argument("--port", type=int)
+    zd.add_argument("--no-browser", action="store_true")
+    zd.add_argument("--delay", type=float, default=3.0, help="seconds before the demo starts")
+    zd.add_argument("--exit", action="store_true", help="quit when done")
+    zd.set_defaults(func=cmd_zone_demo)
     sub.add_parser("download-model").set_defaults(func=cmd_download)
     sub.add_parser("doctor").set_defaults(func=cmd_doctor)
 
