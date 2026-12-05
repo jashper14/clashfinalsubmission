@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
@@ -102,11 +103,21 @@ def cmd_run(args) -> int:
         webbrowser.open(url)
 
     mic = None
+    mic_lock = threading.Lock()
+    rec = None
     if not args.no_voice:
         try:
             from .speech import MicListener, Recognizer
 
             rec = Recognizer(cfg.vosk_model, grammar_phrases(deck_cards(cfg), cfg.macros))
+        except Exception as e:
+            print(f"! Voice disabled: {e}")
+
+    def mic_on() -> None:
+        nonlocal mic
+        with mic_lock:
+            if rec is None or mic is not None:
+                return
             mic = MicListener(
                 rec,
                 on_utterance=lambda u: ctrl.submit_text(u.text, u.speech_end, u.heard_at, u.utt_id),
@@ -115,9 +126,26 @@ def cmd_run(args) -> int:
                 voice_db=cfg.voice_db,
             )
             mic.start()
-            print("Listening... speak commands like: \"hog rider left bridge then log right\"")
-        except Exception as e:
-            print(f"! Voice disabled: {e}")
+            ctrl.mic_live = True
+            ctrl.bus.emit("mic", on=True)
+            print("Microphone ON")
+
+    def mic_off() -> None:
+        nonlocal mic
+        with mic_lock:
+            if mic is None:
+                return
+            mic.stop()  # closes the audio stream: nothing is heard or recorded
+            mic = None
+            ctrl.mic_live = False
+            ctrl.bus.emit("mic", on=False)
+            print("Microphone OFF (match over). Press Enter here or 'Next battle' in the overlay to listen again.")
+
+    ctrl.phase_listeners.append(lambda ph: mic_off() if ph == "over" else mic_on())
+    ctrl.mic_on, ctrl.mic_off = mic_on, mic_off
+    if rec is not None:
+        mic_on()
+        print("Listening... say \"battle\" on the home screen, then commands like \"hog rider left bridge\"")
     print("Type commands here too (Ctrl+C to quit).")
     try:
         while True:
@@ -125,13 +153,14 @@ def cmd_run(args) -> int:
             if not line:
                 while True:
                     time.sleep(3600)
-            if line.strip():
+            if not line.strip() and ctrl.match.phase == "over":
+                ctrl.home()
+            elif line.strip():
                 ctrl.submit_text(line.strip())
     except KeyboardInterrupt:
         pass
     finally:
-        if mic:
-            mic.stop()
+        mic_off()
         ctrl.stop()
         server.shutdown()
         ctrl.device.close()
@@ -237,6 +266,21 @@ def draw_layout(img, layout: Layout):
         t = resolve(loc, p.alias["knight"])
         cv2.circle(out, rect.to_pixel(t.tx, t.ty), 7, (0, 0, 255), -1)
     return out
+
+
+def cmd_set_battle(args) -> int:
+    """Click the Battle button on a home-screen capture once; "battle" then taps there."""
+    from .devices import open_device
+
+    cfg = _cfg(args)
+    dev = open_device(cfg)
+    img = dev.screenshot()
+    print("Open the Clash Royale home screen. Click the yellow Battle button.")
+    (x, y), = _click_points(img, ["click the Battle button"])
+    cfg.battle_button = [round(x / img.shape[1], 4), round(y / img.shape[0], 4)]
+    cfg.save(args.config)
+    print(f"Saved battle_button = {cfg.battle_button}")
+    return 0
 
 
 def cmd_calibrate(args) -> int:
@@ -700,6 +744,9 @@ def main(argv=None) -> int:
     c = sub.add_parser("calibrate")
     c.add_argument("--backend", choices=["adb", "window"])
     c.set_defaults(func=cmd_calibrate)
+
+    sb = sub.add_parser("set-battle", help="click the home-screen Battle button once")
+    sb.set_defaults(func=cmd_set_battle)
 
     lp = sub.add_parser("learn")
     lp.add_argument("--backend", choices=["adb", "window"])

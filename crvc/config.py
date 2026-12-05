@@ -108,6 +108,7 @@ class Config:
     drag_drop_s: float = 0.12  # drag mode: rest on the target before releasing
     tap_delay_s: float = 0.05  # pause between selecting a card and tapping the arena
     templates_dir: str = str(TEMPLATE_DIR)
+    battle_button: list[float] = field(default_factory=lambda: [0.5, 0.80])  # home-screen Battle button, fraction of the screen
 
     # ----------------------------------------------------------------- io
     @classmethod

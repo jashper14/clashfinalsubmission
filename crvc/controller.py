@@ -27,7 +27,9 @@ from .cards import Card
 from .coach import load_history, suggest_deck
 from .config import Config, Layout
 from .devices import Device
+from .match import MatchTracker, Play, fetch_result, label_last
 from .parser import Command, CommandParser
+from .cards import normalize_phrase
 from .vision import ElixirReader, HandReader, HandSlot, crop
 
 ZONE_WAIT_S = 0.4  # extra pause after "card left" so "attack" / "defence" can still follow
@@ -135,6 +137,9 @@ class Controller:
         self._report: tuple[float, Threat] | None = None
         self._seen: list[Threat] = []
         self._threads: list[threading.Thread] = []
+        self.phase_listeners: list = []  # called with "home" | "battle" | "over" (the mic follows this)
+        self.match = MatchTracker(on_phase=self._on_phase, on_report=self._on_report)
+        self.last_report: dict | None = None
 
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -181,6 +186,7 @@ class Controller:
                 time.sleep(0.5)
                 continue
             self._update_advice(snap)
+            self.match.update(sum(1 for s in snap.hand if s.card), snap.elixir)
             frames += 1
             now = time.perf_counter()
             if now - fps_t0 >= 1.0:
@@ -325,6 +331,14 @@ class Controller:
                  + (f"  ({len(fired)} already fired early)" if fired else ""))
         if fired:
             self._report_early(utt_id, t_heard, t_speech_end)
+        if t_speech_end is not None:  # spoken, not typed
+            self.match.heard(ok=any(c.kind != "error" for c in cmds), text=normalize_phrase(text))
+        if any(c.kind == "battle" for c in cmds):
+            self.start_battle()
+            return cmds
+        if any(c.kind == "over" for c in cmds):
+            self.match.end_now()
+            return cmds
 
         if any(c.kind == "resume" for c in cmds):
             self.paused = False
@@ -533,7 +547,7 @@ class Controller:
             }
             return self._finish(job, "done" if confirmed is not False else "unconfirmed", detail, card=card,
                                 latency=lat, pixel=(px, py), slot=slot, target=target.label,
-                                early=job.early, utt=job.utt, t_done=t_done)
+                                early=job.early, utt=job.utt, t_done=t_done, tx=target.tx, ty=target.ty)
 
     def _wait_status(self, job: Job, already: bool, msg: str) -> None:
         if not already:
@@ -544,9 +558,66 @@ class Controller:
         rec = {"id": job.id, "group": job.group, "desc": job.cmd.describe(), "status": status,
                "detail": detail, "card": card.name if card else None, "latency": latency, **extra}
         self.history.append(rec)
+        if status in ("done", "unconfirmed") and card is not None and "tx" in extra:
+            lat = latency or {}
+            self.match.play(Play(time.perf_counter(), card.name, self.card_cost(card) or 0, extra["tx"], extra["ty"],
+                                 bool(extra.get("early")), lat.get("reaction_ms")))
+        elif status == "failed":
+            self.match.failed()
         self.bus.emit("job", **{k: v for k, v in rec.items() if k != "t_done"})
         lat = f"  reaction {latency['reaction_ms']} ms" if latency else ""
         self.log(f"  #{job.id} {status}: {job.cmd.describe()} {detail}{lat}")
+
+    # ---------------------------------------------------------------- match
+    def _on_phase(self, phase: str) -> None:
+        self.log({"battle": "battle started - listening", "over": "match over - microphone off",
+                  "home": "home screen - say \"battle\" to start"}.get(phase, phase))
+        if phase == "over":
+            threading.Thread(target=self.cancel, daemon=True).start()
+        self.bus.emit("phase", phase=phase)
+        for fn in list(self.phase_listeners):
+            threading.Thread(target=fn, args=(phase,), daemon=True).start()
+
+    def _on_report(self, report: dict) -> None:
+        self.last_report = report
+        self.bus.emit("report", **report)
+        threading.Thread(target=self._fetch_result, args=(time.time(),), daemon=True).start()
+
+    def _fetch_result(self, ended: float) -> None:
+        for delay in (15, 45, 90):  # the battle log takes a little while to update
+            if self._stop.wait(delay):
+                return
+            r = fetch_result(self.cfg, since=ended - 600)
+            if r is not None:
+                self.set_result(r, source="Clash Royale API")
+                return
+
+    def set_result(self, result: int, source: str = "you") -> None:
+        rec = label_last(result)
+        if rec:
+            self.log(f"match labelled {'won' if result else 'lost'} ({source})")
+            self.bus.emit("result", result=result, source=source)
+
+    def home(self) -> None:
+        """Back to the home screen: microphone on, waiting for "battle"."""
+        if self.match.phase != "battle":
+            self.match.set_phase("home")
+
+    def start_battle(self) -> None:
+        if self.match.phase == "battle":
+            self.log("already in a battle")
+            return
+        snap = self.snap
+        if snap.frame is None:
+            self.log("no screen capture yet")
+            return
+        h, w = snap.frame.shape[:2]
+        fx, fy = self.cfg.battle_button
+        x, y = int(fx * w), int(fy * h)
+        self.device.tap(x, y)
+        self.taps.append({"t": time.time(), "x": x, "y": y, "slot": -1, "label": "Battle"})
+        self.log(f"tapped Battle at ({x},{y})")
+        self.bus.emit("phase", phase="starting")
 
     def wait_idle(self, timeout: float = 10.0) -> bool:
         """Block until every submitted job has finished (used by tests/CLI)."""

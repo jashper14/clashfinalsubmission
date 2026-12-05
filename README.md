@@ -74,6 +74,20 @@ With `player_tag` and `cr_token` in `config.json` (free token from developer.cla
 During a match the overlay shows a suggested move. Say `suggest` to refresh it, `confirm` to play it,
 `enemy tank left` / `enemy swarm right` / `enemy air left` to describe a push, and `show deck` for the deck suggestion.
 
+## Match flow: home → battle → report
+
+- **Home screen:** say `battle` (or click **Battle** on the overlay) and it taps the game's Battle button.
+  Run `python -m crvc set-battle` once and click the button so the tap lands in the right place.
+- **Battle:** detected from the screen (your hand cards are visible). Commands work as usual.
+  Say `match over` or click **End match** if you need to end it by hand.
+- **Match over:** detected when the hand stays off screen for 5 s. The microphone stream is closed,
+  so nothing is heard or recorded, and queued plays are cancelled. Click **Next battle** (or press Enter in the terminal)
+  to turn the mic back on for the next `battle`.
+- **Battle report:** measured from the match itself: length, cards and elixir spent, time at full elixir,
+  callouts understood, reaction time. k-means groups each 10 s of the match into pushing / defending / sitting on elixir.
+  A logistic regression win model trains on your own labelled matches (`matches.json`). Label them with **I won** / **I lost**,
+  or set `player_tag` + `cr_token` and the result is fetched from the Clash Royale API. It starts predicting after 6 labelled matches.
+
 ## Playing a real match
 
 ### 1. Connect the game

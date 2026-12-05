@@ -79,7 +79,7 @@ FILLER_WORDS = {
 class Command:
     """One thing the controller should do."""
 
-    kind: str  # play | cancel | learn | repeat | pause | resume | suggest | confirm | threat | deck | error
+    kind: str  # play | cancel | learn | repeat | pause | resume | suggest | confirm | threat | deck | battle | over | error
     card: Card | None = None
     slot: int | None = None  # 0-based hand slot
     role: str | None = None  # spell | building | cheapest | tank
@@ -191,6 +191,10 @@ class CommandParser:
             return [Command("threat", role=THREAT_WORDS[core[1]], location=LocationSpec("bridge", core[2]), text=text)]
         if core == ["show", "deck"]:
             return [Command("deck", text=text)]
+        if core in (["battle"], ["start", "battle"]):  # "battle ram ..." still means the card
+            return [Command("battle", text=text)]
+        if core in (["match", "over"], ["game", "over"]):
+            return [Command("over", text=text)]
         no_cards = not self._find_mentions(tokens)
         if no_cards and any(t in SUGGEST_WORDS for t in tokens):
             return [Command("suggest", text=text)]
@@ -443,7 +447,8 @@ _SPOKEN_LOCATIONS = [
 _SPOKEN_LOCATIONS += [f"{a} {b}" for side in ("left", "right") for a, b in (
     (side, "attack"), ("attack", side), (side, "offence"), (side, "push"), (side, "defence"), ("defend", side))]
 _VERBS = ["drop", "play", "put", "place", "cast", "deploy", "send", "use", "throw"]
-_CONTROL_PHRASES = ["cancel", "stop", "again", "repeat", "pause", "resume", "suggest", "confirm", "show deck"] + [
+_CONTROL_PHRASES = ["cancel", "stop", "again", "repeat", "pause", "resume", "suggest", "confirm", "show deck",
+                    "battle", "start battle", "match over", "game over"] + [
     f"enemy {t} {side}" for t in THREAT_WORDS for side in ("left", "right")]
 
 
