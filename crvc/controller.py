@@ -604,10 +604,11 @@ class Controller:
             self.match.set_phase("home")
 
     def start_battle(self) -> None:
-        if self.match.phase == "battle":
+        snap = self.snap
+        hand_up = sum(1 for s in snap.hand if s.card) >= 3
+        if self.match.phase == "battle" and hand_up:
             self.log("already in a battle")
             return
-        snap = self.snap
         if snap.frame is None:
             self.log("no screen capture yet")
             return

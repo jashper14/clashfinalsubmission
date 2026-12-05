@@ -103,7 +103,8 @@ def test_controller_taps_battle_and_tracks_match(tmp_path):
     dev = SimDevice(sim)
     real_tap = dev.tap
     dev.tap = lambda x, y: (taps.append((x, y)), real_tap(x, y))
-    ctrl = Controller(Config(tap_delay_s=0.0), dev, HandReader(tmp_path), EventBus(), verbose=False)
+    reader = HandReader(tmp_path)
+    ctrl = Controller(Config(tap_delay_s=0.0), dev, reader, EventBus(), verbose=False)
     phases = []
     ctrl.phase_listeners.append(phases.append)
     ctrl.start()
@@ -112,9 +113,19 @@ def test_controller_taps_battle_and_tracks_match(tmp_path):
         ctrl.submit_text("battle", t_speech_end=0.0)
         h, w = ctrl.snap.frame.shape[:2]
         assert taps and taps[0] == (int(0.5 * w), int(0.8 * h))
-        ctrl.match.set_phase("battle")
+        ctrl.match.set_phase("battle")  # wrongly "in battle" with no hand on screen: still taps
         ctrl.submit_text("battle")
-        assert len(taps) == 1  # no Battle tap during a match
+        assert len(taps) == 2
+        __import__("time").sleep(0.4)  # let the tracker see the empty hand first
+        for card in sim.deck:
+            reader.learn(sim._faces[card.key], card)
+        import time
+        end = time.perf_counter() + 3
+        while ctrl.match.phase != "battle" and time.perf_counter() < end:
+            time.sleep(0.05)
+        assert ctrl.match.phase == "battle"  # detected from the screen
+        ctrl.submit_text("battle")
+        assert len(taps) == 2  # real battle, hand visible: no Battle tap
     finally:
         ctrl.stop()
 
@@ -131,4 +142,17 @@ def test_no_new_battle_until_the_hand_leaves_the_screen():
     tr.update(0, 0, now=8.0)
     for i in range(33, 45):
         tr.update(4, 5, now=i * 0.25)
+    assert tr.phase == "battle"
+
+
+def test_one_stray_card_on_the_home_screen_is_not_a_battle():
+    tr = M.MatchTracker()
+    for i in range(40):
+        tr.update(1, 0, now=i * 0.25)
+    assert tr.phase == "home"
+    for i in range(40, 50):
+        tr.update(4, 5, now=i * 0.25)
+    assert tr.phase == "battle"
+    for i in range(50, 60):  # one card greyed out / mid-cycle: still the same battle
+        tr.update(2, 5, now=i * 0.25)
     assert tr.phase == "battle"

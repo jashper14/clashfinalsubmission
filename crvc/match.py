@@ -79,7 +79,8 @@ class MatchTracker:
 
     def update(self, hand_known: int, elixir: float, now: float | None = None) -> None:
         now = time.perf_counter() if now is None else now
-        seen = hand_known >= 1
+        # a real battle shows the whole hand; one stray match on the home screen is not a battle
+        seen = hand_known >= (2 if self.phase == "battle" else 3)
         with self._lock:
             if seen:
                 self._last_seen = now
