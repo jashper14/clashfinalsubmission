@@ -13,9 +13,12 @@ import queue
 import threading
 import time
 import wave
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
+
+import numpy as np
 
 SAMPLE_RATE = 16000
 BLOCK = 800  # 50 ms of audio per callback
@@ -44,60 +47,62 @@ def _load_model(model_dir: str):
     return vosk.Model(str(path))
 
 
-def _model_words(model_dir: str) -> set[str] | None:
-    for cand in (Path(model_dir) / "graph" / "words.txt", Path(model_dir) / "words.txt"):
-        if cand.exists():
-            return {line.split()[0] for line in cand.read_text(errors="ignore").splitlines() if line.strip()}
-    return None
+def build_grammar(model, phrases: list[str]) -> tuple[list[str], list[str]]:
+    """Returns (phrases the model can hear, words missing from the model)."""
+    words = {w for p in phrases for w in p.split()}
+    missing = {w for w in words if model.vosk_model_find_word(w) < 0}
+    kept = [p for p in phrases if not missing & set(p.split())]
+    return kept + ["[unk]"], sorted(missing)
 
 
-def build_grammar(model_dir: str, vocabulary: list[str]) -> tuple[list[str], list[str]]:
-    """Returns (grammar, words_missing_from_model)."""
-    known = _model_words(model_dir)
-    if known is None:
-        return vocabulary + ["[unk]"], []
-    kept = [w for w in vocabulary if w in known]
-    missing = [w for w in vocabulary if w not in known]
-    return kept + ["[unk]"], missing
+def block_db(x: np.ndarray) -> float:
+    return float(10 * np.log10(np.mean(x * x) + 1e-9))
 
 
-def _probe_missing_words(model, grammar: list[str]) -> list[str]:
-    """Vosk only *logs* grammar words that are not in the model's lexicon, so
-    capture its stderr once to learn which words to drop."""
-    import os
-    import re
-    import tempfile
+class NoiseGate:
+    """Silences everything clearly quieter than the player, so a crowd neither
+    adds words to a command nor delays the end-of-speech detection.
 
-    import vosk
+    While closed, the newest PREROLL blocks are held back and released when the
+    gate opens, so soft word onsets survive and no latency is added to speech."""
 
-    vosk.SetLogLevel(0)  # warnings must be on for the probe
-    sys_fd = 2
-    saved = os.dup(sys_fd)
-    with tempfile.TemporaryFile(mode="w+b") as tmp:
-        try:
-            os.dup2(tmp.fileno(), sys_fd)
-            vosk.KaldiRecognizer(model, SAMPLE_RATE, json.dumps(grammar))
-        finally:
-            os.dup2(saved, sys_fd)
-            os.close(saved)
-            vosk.SetLogLevel(-1)
-        tmp.seek(0)
-        log = tmp.read().decode(errors="ignore")
-    return re.findall(r"missing in vocabulary: '([^']+)'", log)
+    PREROLL = 4
+    HANGOVER = 8
+    HISTORY = 160
+
+    def __init__(self, voice_db: float | None = None, open_db: float = 4.0, below_voice_db: float = 8.0):
+        self.open_db = open_db
+        self.min_db = -60.0 if voice_db is None else voice_db - below_voice_db
+        self.levels: deque[float] = deque(maxlen=self.HISTORY)
+        self.held: deque[bytes] = deque()
+        self.hang = 0
+        self.level = self.floor = -90.0
+
+    def process(self, data: bytes) -> bytes:
+        x = np.frombuffer(data, np.int16).astype(np.float32) / 32768
+        self.level = block_db(x)
+        self.levels.append(self.level)
+        self.floor = float(np.percentile(self.levels, 25))
+        if self.level > max(self.floor + self.open_db, self.min_db):
+            self.hang = self.HANGOVER
+        elif self.hang:
+            self.hang -= 1
+        self.held.append(data)
+        if self.hang:
+            out = b"".join(self.held)
+            self.held.clear()
+            return out
+        if len(self.held) > self.PREROLL:
+            return bytes(len(self.held.popleft()))
+        return b""
 
 
 class Recognizer:
-    def __init__(self, model_dir: str, vocabulary: list[str]):
+    def __init__(self, model_dir: str, phrases: list[str]):
         import vosk
 
         self.model = _load_model(model_dir)
-        grammar, missing = build_grammar(model_dir, vocabulary)
-        try:
-            probed = set(_probe_missing_words(self.model, grammar))
-        except Exception:
-            probed = set()
-        self.missing = sorted(set(missing) | probed)
-        self.grammar = [w for w in grammar if w not in probed]
+        self.grammar, self.missing = build_grammar(self.model, phrases)
         self._vosk = vosk
 
     def new(self):
@@ -174,7 +179,9 @@ class MicListener:
     """Streams the microphone into Vosk on a background thread."""
 
     def __init__(self, recognizer: Recognizer, on_utterance: Callable[[Utterance], None],
-                 on_partial: Callable[[str, int], None] | None = None, device=None):
+                 on_partial: Callable[[str, int], None] | None = None, device=None,
+                 voice_db: float | None = None):
+        self.gate = NoiseGate(voice_db, below_voice_db=6.0)
         self.recognizer = recognizer
         self.on_utterance = on_utterance
         self.on_partial = on_partial
@@ -208,8 +215,21 @@ class MicListener:
                     data = self._q.get(timeout=0.2)
                 except queue.Empty:
                     continue
-                if not self.muted:
+                if self.muted:
+                    continue
+                data = self.gate.process(data)
+                if data:
                     dec.feed(data)
+
+
+def record_levels(seconds: float, device=None) -> np.ndarray:
+    """Loudness (dB) of every 50 ms block heard by the microphone."""
+    import sounddevice as sd
+
+    x = sd.rec(int(seconds * SAMPLE_RATE), samplerate=SAMPLE_RATE, channels=1, dtype="int16", device=device)
+    sd.wait()
+    x = x[:, 0].astype(np.float32) / 32768
+    return np.array([block_db(x[i:i + BLOCK]) for i in range(0, len(x) - BLOCK, BLOCK)])
 
 
 def stream_wav(recognizer: Recognizer, path: str, on_utterance, on_partial=None, realtime: bool = True,

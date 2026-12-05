@@ -6,6 +6,9 @@
   parse "text"    show how a sentence is understood
   wav FILE        recognize + parse a 16 kHz mono WAV file
   test-mic        live transcription only (no taps)
+  deck NAMES      set your 8-card deck by hand, e.g. deck "hog, valk, fireball, ..."
+  coach           load deck + match history from your profile, suggest a cheaper deck
+  mic-setup       measure hall noise and your voice so other voices are ignored
   bench           measured accuracy + reaction time (synthesized speech, simulator)
   demo            hands-free scripted match in the simulator with the overlay
   download-model  fetch the offline Vosk speech model (~40 MB)
@@ -57,7 +60,7 @@ def seed_sim_templates(cfg: Config, sim) -> None:
             reader.learn(sim._faces[card.key], card)
 
 
-def build(cfg: Config, verbose=True):
+def build(cfg: Config, verbose=True, enemy_every_s=None):
     from .controller import Controller, EventBus
     from .devices import SimDevice, open_device
     from .vision import HandReader
@@ -65,7 +68,9 @@ def build(cfg: Config, verbose=True):
     if cfg.backend == "sim":
         from .sim import Simulator
 
-        device = SimDevice(Simulator(deck=cfg.deck or None))
+        sim = Simulator(deck=cfg.deck or None, enemy_every_s=enemy_every_s)
+        cfg.deck = [c.name for c in sim.deck]
+        device = SimDevice(sim)
         seed_sim_templates(cfg, device.sim)
     else:
         device = open_device(cfg)
@@ -75,10 +80,14 @@ def build(cfg: Config, verbose=True):
 
 def cmd_run(args) -> int:
     from .overlay import serve
-    from .parser import grammar_vocabulary
+    from .parser import grammar_phrases
 
     cfg = _cfg(args)
-    ctrl = build(cfg)
+    ctrl = build(cfg, enemy_every_s=12.0)
+    if len(cfg.deck) != 8:
+        print("! YOUR DECK IS NOT SET. Voice accuracy is much lower. Run `python -m crvc coach` or `python -m crvc deck ...`")
+    if cfg.backend != "sim" and cfg.voice_db is None:
+        print("! Microphone not set up: other people's voices may play your cards. Run `python -m crvc mic-setup`")
     if cfg.backend != "sim" and not ctrl.hand.templates:
         print("! No card templates yet. Run `python -m crvc learn` during a match, or say "
               "\"slot one is <card>\" for each slot while playing.")
@@ -97,12 +106,13 @@ def cmd_run(args) -> int:
         try:
             from .speech import MicListener, Recognizer
 
-            rec = Recognizer(cfg.vosk_model, grammar_vocabulary(deck_cards(cfg), cfg.macros))
+            rec = Recognizer(cfg.vosk_model, grammar_phrases(deck_cards(cfg), cfg.macros))
             mic = MicListener(
                 rec,
                 on_utterance=lambda u: ctrl.submit_text(u.text, u.speech_end, u.heard_at, u.utt_id),
                 on_partial=ctrl.submit_partial,
                 device=args.mic,
+                voice_db=cfg.voice_db,
             )
             mic.start()
             print("Listening... speak commands like: \"hog rider left bridge then log right\"")
@@ -174,7 +184,7 @@ def layout_from_clicks(width, height, pts) -> Layout:
     x0, y0 = ex - 3.5 * sx, ey - 6.5 * sy
     arena = [x0, y0, x0 + 18 * sx, y0 + 32 * sy]
     c1 = ((c1x0 + c1x1) / 2, (c1y0 + c1y1) / 2)
-    slots = [[c1[0] + (c4x - c1[0]) * k / 3, c1[1] + (c4y - c1[1]) * k / 3] for k in range(4)]
+    slots = [[c1[0] + (c4x - c1[0]) * k / 3, c1[1]] for k in range(4)]  # the hand is one straight row
     size = [abs(c1x1 - c1x0), abs(c1y1 - c1y0)]
     return Layout(width, height, arena, slots, size, [min(bx0, bx1), (by0 + by1) / 2, max(bx0, bx1)])
 
@@ -348,11 +358,11 @@ def cmd_parse(args) -> int:
 
 
 def cmd_wav(args) -> int:
-    from .parser import CommandParser, grammar_vocabulary
+    from .parser import CommandParser, grammar_phrases
     from .speech import Recognizer, transcribe_wav
 
     cfg = _cfg(args)
-    rec = Recognizer(cfg.vosk_model, grammar_vocabulary(deck_cards(cfg), cfg.macros))
+    rec = Recognizer(cfg.vosk_model, grammar_phrases(deck_cards(cfg), cfg.macros))
     p = CommandParser(deck=cfg.deck or None)
     t0 = time.perf_counter()
     for u in transcribe_wav(rec, args.file):
@@ -364,11 +374,11 @@ def cmd_wav(args) -> int:
 
 
 def cmd_test_mic(args) -> int:
-    from .parser import CommandParser, grammar_vocabulary
+    from .parser import CommandParser, grammar_phrases
     from .speech import MicListener, Recognizer
 
     cfg = _cfg(args)
-    rec = Recognizer(cfg.vosk_model, grammar_vocabulary(deck_cards(cfg), cfg.macros))
+    rec = Recognizer(cfg.vosk_model, grammar_phrases(deck_cards(cfg), cfg.macros))
     if rec.missing:
         print(f"(words unknown to this model, ignored: {', '.join(rec.missing[:20])}{'...' if len(rec.missing) > 20 else ''})")
     p = CommandParser(deck=cfg.deck or None)
@@ -379,7 +389,7 @@ def cmd_test_mic(args) -> int:
         for c in p.parse(u.text):
             print("   ", c.describe())
 
-    mic = MicListener(rec, show, device=args.mic)
+    mic = MicListener(rec, show, device=args.mic, voice_db=cfg.voice_db)
     mic.start()
     print("Speak (Ctrl+C to stop)...")
     try:
@@ -387,6 +397,81 @@ def cmd_test_mic(args) -> int:
             time.sleep(1)
     except KeyboardInterrupt:
         mic.stop()
+    return 0
+
+
+def _save_deck(cfg: Config, names: list[str], path) -> None:
+    from .cards import get_card
+
+    unknown = [n for n in names if get_card(n) is None]
+    if unknown:
+        print(f"! Not in this app's card list, so they cannot be played by voice: {', '.join(unknown)}")
+    cfg.deck = [get_card(n).name for n in names if get_card(n)]
+    cfg.save(path)
+    print("Voice deck: " + ", ".join(cfg.deck))
+
+
+def cmd_deck(args) -> int:
+    from .cards import build_alias_table, normalize_phrase
+
+    cfg = _cfg(args)
+    names = [n.strip() for n in " ".join(args.cards).split(",") if n.strip()]
+    if names:
+        table = build_alias_table()
+        cards = [table.get(normalize_phrase(n)) for n in names]
+        bad = [n for n, c in zip(names, cards) if c is None]
+        if bad or len({c.key for c in cards if c}) != 8:
+            raise SystemExit(f"need 8 different cards, separated by commas. Unknown: {bad or 'none'}")
+        _save_deck(cfg, [c.name for c in cards], args.config)
+    else:
+        print("Voice deck: " + (", ".join(cfg.deck) or "not set"))
+    return 0
+
+
+def cmd_coach(args) -> int:
+    from .coach import CoachError, load_history, suggest_deck, sync
+
+    cfg = _cfg(args)
+    try:
+        history = sync(cfg)
+        _save_deck(cfg, history["current_deck"], args.config)
+    except CoachError as e:
+        print(f"! {e}")
+        history = load_history()
+        if not history:
+            return 1
+        print("Using the match history saved earlier.")
+    d = suggest_deck(history)
+    if d is None:
+        print("No usable battles found yet.")
+        return 1
+    print(f"\nSuggested deck (average elixir {d.old_avg} -> {d.avg}, from {d.battles} battles, "
+          f"{d.win_rate:.0%} wins with the deck it is based on):")
+    print("  " + ", ".join(d.deck))
+    for r in d.reasons:
+        print("  - " + r)
+    print("\nTo use it, build it in the game, then run this command again so the voice deck matches.")
+    return 0
+
+
+def cmd_mic_setup(args) -> int:
+    import numpy as np
+
+    from .speech import record_levels
+
+    cfg = _cfg(args)
+    input("1/2  Stay SILENT for 4 seconds. Press ENTER to start... ")
+    noise = float(np.percentile(record_levels(4, args.mic), 90))
+    input('2/2  Say "hog rider left bridge, fireball right bridge" at match volume. Press ENTER, then speak... ')
+    voice = float(np.percentile(record_levels(5, args.mic), 85))
+    margin = voice - noise
+    print(f"Hall noise {noise:.0f} dB, your voice {voice:.0f} dB: you are {margin:.0f} dB louder.")
+    if margin < 10:
+        print("TOO CLOSE to the noise. Use a headset mic 2-3 cm from your mouth, then run this again. Nothing saved.")
+        return 1
+    cfg.voice_db = round(voice, 1)
+    cfg.save(args.config)
+    print("Saved. Run this again whenever you change microphone, seat or volume.")
     return 0
 
 
@@ -513,12 +598,12 @@ def run_script(ctrl, rec, script, realtime=True, play_audio=False, gap_s=0.0, ou
 
 def _sim_controller(cfg, verbose):
     from .speech import Recognizer
-    from .parser import grammar_vocabulary
+    from .parser import grammar_phrases
 
     cfg.backend = "sim"
     cfg.tap_delay_s = min(cfg.tap_delay_s, 0.02)
     ctrl = build(cfg, verbose=verbose)
-    rec = Recognizer(cfg.vosk_model, grammar_vocabulary(deck_cards(cfg), cfg.macros))
+    rec = Recognizer(cfg.vosk_model, grammar_phrases(deck_cards(cfg), cfg.macros))
     ctrl.start()
     ctrl.wait_snapshot_after(0, 2.0)
     return ctrl, rec
@@ -595,6 +680,14 @@ def main(argv=None) -> int:
     m = sub.add_parser("test-mic")
     m.add_argument("--mic", default=None)
     m.set_defaults(func=cmd_test_mic)
+
+    dk = sub.add_parser("deck", help="show or set your 8-card deck")
+    dk.add_argument("cards", nargs="*")
+    dk.set_defaults(func=cmd_deck)
+    sub.add_parser("coach", help="load your deck and history, suggest a cheaper deck").set_defaults(func=cmd_coach)
+    ms = sub.add_parser("mic-setup", help="measure hall noise and your voice")
+    ms.add_argument("--mic", default=None)
+    ms.set_defaults(func=cmd_mic_setup)
 
     sub.add_parser("bench", help="measure accuracy + latency with synthesized speech").set_defaults(func=cmd_bench)
     d = sub.add_parser("demo", help="hands-free scripted match in the simulator, with overlay")

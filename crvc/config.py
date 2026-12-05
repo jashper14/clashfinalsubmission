@@ -87,6 +87,10 @@ class Config:
     window_region: list[int] | None = None  # [left, top, width, height] in screen pixels
     layout: Layout | None = None
     deck: list[str] = field(default_factory=list)
+    player_tag: str = ""  # your Clash Royale tag, e.g. "#ABC123"
+    cr_token: str = ""  # official API token (or set the CR_API_TOKEN environment variable)
+    cr_api_base: str = "https://api.clashroyale.com/v1"
+    voice_db: float | None = None  # your voice level, measured by `mic-setup`; quieter voices are ignored
     card_costs: dict[str, int] = field(default_factory=dict)
     macros: dict[str, str] = field(default_factory=dict)  # voice combos: phrase -> commands
     speculative: bool = True  # fire finished commands before you stop speaking

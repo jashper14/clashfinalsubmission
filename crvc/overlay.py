@@ -13,6 +13,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
+from .arena import resolve
 from .controller import Controller, encode_jpeg
 
 PAGE = r"""<!DOCTYPE html>
@@ -46,12 +47,15 @@ main{display:grid;grid-template-columns:minmax(260px,360px) 1fr;gap:16px;padding
 form{display:flex;gap:8px;margin-top:12px}input{flex:1;background:#11152a;color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:10px;font-size:15px}
 button{background:var(--blue);color:#06101f;border:0;border-radius:8px;padding:0 16px;font-weight:700;cursor:pointer}
 .early{color:#ffd84d;font-weight:800;margin-right:6px}#pausedPill{display:none;color:var(--bad);border-color:var(--bad)}
+.advice{border-color:var(--warn)}.advice b{font-size:30px;display:block;line-height:1.2}.advice.flash{background:#3a3313}.advice .go{color:var(--ok);font-weight:700}
 .log{font:12px ui-monospace,Menlo,monospace;color:var(--dim);max-height:140px;overflow:auto;white-space:pre-wrap}
 </style></head><body>
 <header><h1>Voice-to-Action Controller</h1><span id="conn" class="pill">connecting</span><span id="fps" class="pill">- fps</span><span id="backend" class="pill"></span><span id="pausedPill" class="pill">PAUSED - say "resume"</span></header>
 <main>
  <section class="panel"><h2>Game screen</h2><img id="screen" alt="live game capture"></section>
  <section style="display:flex;flex-direction:column;gap:16px">
+  <div class="panel advice" id="advice"><h2>Suggested move</h2><b id="adv">No threat</b><div id="advwhy" class="detail">Say "suggest" any time, then "confirm" to play it</div></div>
+  <div class="panel" id="deckPanel" style="display:none"><h2>Suggested deck</h2><div id="deck"></div></div>
   <div class="panel"><h2>Heard</h2><div id="heard" class="heard">Say a command, e.g. "Valkyrie middle, then fireball right bridge"</div>
    <div id="partial" class="partial"></div>
    <div class="big"><div class="metric"><b id="react">-</b><span>reaction (speech end to tap)</span></div>
@@ -99,6 +103,11 @@ function connect(){
       $('elx').textContent=m.elixir.toFixed(1);$('elxbar').style.width=(m.elixir*10)+'%';
     }else if(m.type==='heard'){$('heard').textContent='"'+m.text+'"';$('partial').textContent=m.commands.join('  |  ');}
     else if(m.type==='partial'){$('partial').textContent=m.text+' ...'}
+    else if(m.type==='advice'){$('adv').textContent=m.card?m.card+' \u2192 '+m.where:'No threat, save elixir';
+      $('advwhy').innerHTML=m.card?esc(m.reason)+(m.affordable?' <span class="go">say "confirm"</span>':' (waiting for elixir)'):'Say "suggest" any time, then "confirm" to play it';
+      $('advice').classList.toggle('flash',!!m.highlight)}
+    else if(m.type==='deck'){$('deckPanel').style.display='block';
+      $('deck').innerHTML=`<b>${m.deck.map(esc).join(', ')}</b><div class="detail">average elixir ${m.old_avg} \u2192 ${m.avg} | from ${m.battles} battles<br>${m.reasons.map(esc).join('<br>')}</div>`}
     else if(m.type==='job'){renderJob(m)}
     else if(m.type==='log'){const l=$('log');l.textContent=(m.msg+'\n'+l.textContent).slice(0,4000)}
     else if(m.type==='hello'){$('backend').textContent=m.backend}
@@ -119,10 +128,17 @@ def annotate(frame, controller: Controller):
     import cv2
 
     taps = [t for t in controller.taps if time.time() - t["t"] < 2.0]
-    if not taps:
+    advice = controller.advice
+    if not taps and not advice:
         return frame
     out = frame.copy()
     scale = max(1, frame.shape[0] // 640)
+    if advice:
+        target = resolve(advice.location, advice.card)
+        p = controller.cfg.layout_for(frame.shape[1], frame.shape[0]).arena_rect.to_pixel(target.tx, target.ty)
+        cv2.circle(out, p, 20 * scale, (0, 255, 0), 3 * scale)
+        cv2.putText(out, advice.card.name, (max(p[0] - 40 * scale, 4), p[1] - 26 * scale), cv2.FONT_HERSHEY_SIMPLEX,
+                    0.6 * scale, (0, 255, 0), 2 * scale, cv2.LINE_AA)
     for t in taps:
         age = time.time() - t["t"]
         r = int((14 + age * 20) * scale)

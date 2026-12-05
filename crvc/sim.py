@@ -57,9 +57,21 @@ def _card_face(card: Card, w: int, h: int) -> np.ndarray:
     return img
 
 
+@dataclass
+class Enemy:
+    kind: str  # unit | swarm
+    tx: float
+    at: float
+    from_ty: float = 9.0
+
+    def ty(self, now: float) -> float:
+        return self.from_ty + (now - self.at) * 1.1
+
+
 class Simulator:
     def __init__(self, deck: list[str] | None = None, width: int = 720, height: int = 1280,
-                 clock=time.monotonic, start_elixir: float = 5.0):
+                 clock=time.monotonic, start_elixir: float = 5.0,
+                 enemy_every_s: float | None = None):
         names = deck if deck and len(deck) == 8 else DEFAULT_DECK
         self.deck = [get_card(n) for n in names]
         if any(c is None for c in self.deck):
@@ -75,6 +87,10 @@ class Simulator:
         self.deployed: list[Deployed] = []  # shown on screen (recent)
         self.played: list[Deployed] = []  # full history
         self.rejected: list[str] = []
+        self.enemies: list[Enemy] = []
+        self.enemy_every_s = enemy_every_s  # None = no opponent
+        self._next_enemy = clock() + 4.0
+        self._wave = 0
         self._lock = threading.Lock()
         w, h = (int(v) for v in self.layout.slot_size)
         self._faces = {c.key: _card_face(c, w, h) for c in self.deck}
@@ -119,6 +135,27 @@ class Simulator:
             self.queue.append(card)
             self.selected = None
 
+    def _step_enemies(self, img: np.ndarray, now: float) -> None:
+        if self.enemy_every_s and now >= self._next_enemy:
+            kind, tx = (("unit", 3.5), ("swarm", 14.5), ("unit", 14.5), ("swarm", 3.5))[self._wave % 4]
+            self.enemies.append(Enemy(kind, tx, now))
+            self._wave += 1
+            self._next_enemy = now + self.enemy_every_s
+        rect = self.layout.arena_rect
+        alive = []
+        for e in self.enemies:
+            ty = e.ty(now)
+            beaten = any(d.at > e.at and now - d.at > 1.0 and abs(d.tx - e.tx) < 7 and abs(d.ty - ty) < 7
+                         for d in self.deployed)
+            if beaten or ty > 24:
+                continue
+            alive.append(e)
+            for dx, dy in ((0, 0),) if e.kind == "unit" else ((-1, -0.6), (1, -0.6), (-1, 0.8), (1, 0.8)):
+                x, y = rect.to_pixel(e.tx + dx, ty + dy)
+                cv2.circle(img, (x, y + 14), 11 if e.kind == "unit" else 7, (60, 60, 60), -1)
+                cv2.rectangle(img, (x - 14, y - 6), (x + 14, y), (40, 30, 230), -1)
+        self.enemies = alive
+
     # ------------------------------------------------------------ render
     def _draw_arena(self) -> np.ndarray:
         img = np.zeros((self.height, self.width, 3), np.uint8)
@@ -160,6 +197,7 @@ class Simulator:
                 cv2.circle(img, p, 14, (0, 0, 0), 2)
                 cv2.putText(img, d.card.name[:10], (p[0] - 30, p[1] - 18), cv2.FONT_HERSHEY_SIMPLEX,
                             0.45, (255, 255, 255), 1, cv2.LINE_AA)
+            self._step_enemies(img, now)
             # hand
             for i, card in enumerate(self.hand):
                 x0, y0, x1, y1 = self.layout.slot_box(i)

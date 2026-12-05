@@ -14,13 +14,15 @@ import itertools
 import queue
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 import cv2
 import numpy as np
 
-from .arena import resolve
+from .advisor import Advice, Threat, advise, find_threats
+from .arena import LEFT_X, RIGHT_X, resolve
 from .cards import Card
+from .coach import load_history, suggest_deck
 from .config import Config, Layout
 from .devices import Device
 from .parser import Command, CommandParser
@@ -76,6 +78,24 @@ class Job:
     utt: int | None = None
 
 
+def _unfired(cmds: list[Command], fired: list[Command]) -> list[Command]:
+    """Commands not yet executed early.  Matched by card, not by position: the
+    final transcript may insert or drop a word the live one had."""
+    left = [(c.card, c.slot, c.role) for c in fired]
+    out = []
+    for c in cmds:
+        who = (c.card, c.slot, c.role)
+        if who in left:
+            left.remove(who)
+        else:
+            out.append(c)
+    return out
+
+
+ADVICE_HOLD_S = 2.5  # keep advice on screen long enough to read and confirm it
+REPORT_S = 6.0  # how long a spoken "enemy tank left" stays valid
+
+
 class Controller:
     def __init__(self, cfg: Config, device: Device, hand_reader: HandReader,
                  bus: EventBus | None = None, verbose: bool = True):
@@ -100,12 +120,16 @@ class Controller:
         self._n_submitted = 0
         self._fresh_after = 0.0
         self.paused = False
-        self._spec: dict[int, int] = {}  # utterance -> commands already fired early
+        self._spec: dict[int, list[Command]] = {}  # utterance -> commands already fired early
         self._partial_lock = threading.RLock()
         self._last_partial: tuple[str, int, float] | None = None
         self._finalized: set[int] = set()
         self._utt_group: dict[int, int] = {}
         self.taps: list[dict] = []
+        self.advice: Advice | None = None
+        self._advice_t = 0.0
+        self._report: tuple[float, Threat] | None = None
+        self._seen: list[Threat] = []
         self._threads: list[threading.Thread] = []
 
     # ------------------------------------------------------------ lifecycle
@@ -152,6 +176,7 @@ class Controller:
                 self.log(f"capture error: {e}")
                 time.sleep(0.5)
                 continue
+            self._update_advice(snap)
             frames += 1
             now = time.perf_counter()
             if now - fps_t0 >= 1.0:
@@ -177,6 +202,62 @@ class Controller:
                 self._snap_cond.wait(left)
             return self.snap
 
+    # --------------------------------------------------------------- advice
+    def _threats(self, snap: Snapshot) -> list[Threat]:
+        now_seen = find_threats(snap.frame, snap.layout)
+        # must be visible in two frames in a row, which drops flashes and effects
+        steady = [t for t in now_seen
+                  if any(abs(t.tx - p.tx) < 2 and abs(t.ty - p.ty) < 2 for p in self._seen)]
+        self._seen = now_seen
+        if self._report and time.perf_counter() - self._report[0] < REPORT_S:
+            said = self._report[1]
+            same = next((t for t in steady if t.lane == said.lane), said)
+            steady = [Threat(said.kind, said.lane, same.tx, max(same.ty, said.ty))] + [t for t in steady if t is not same]
+        return steady
+
+    def _update_advice(self, snap: Snapshot, force: bool = False) -> None:
+        new = advise([s.card for s in snap.hand], snap.elixir, self._threats(snap))
+        now = time.perf_counter()
+        old = self.advice
+        if old and not force and now - self._advice_t < ADVICE_HOLD_S and any(s.card is old.card for s in snap.hand):
+            return
+        if new and old and (new.card, new.where, new.reason) == (old.card, old.where, old.reason) and not force:
+            self.advice = new
+            return
+        if new is None and old is None and not force:
+            return
+        self.advice, self._advice_t = new, now
+        self.bus.emit("advice", highlight=force, card=new.card.name if new else None,
+                      where=new.where if new else None, reason=new.reason if new else None,
+                      affordable=new.affordable if new else None)
+
+    def _advisor_command(self, c: Command) -> None:
+        if c.kind == "threat":
+            x = LEFT_X if c.location.lateral == "left" else RIGHT_X
+            self._report = (time.perf_counter(), Threat(c.role, c.location.lateral, x, 17.0))
+        if c.kind in ("threat", "suggest"):
+            if self.snap.frame is not None:
+                self._update_advice(self.snap, force=True)
+            self.log(f"advice: {self.advice.card.name} {self.advice.where} ({self.advice.reason})"
+                     if self.advice else "advice: nothing urgent, save elixir")
+        elif c.kind == "confirm":
+            a = self.advice
+            if a is None:
+                self.log("nothing to confirm")
+                return
+            now = time.perf_counter()
+            play = Command("play", card=a.card, location=a.location, text=c.text)
+            self._last_plays = [play]
+            self._enqueue(Job(next(self._ids), play, now, now, now, next(self._groups)))
+            self.advice = None
+            self.bus.emit("advice", highlight=False, card=None, where=None, reason=None, affordable=None)
+        elif c.kind == "deck":
+            d = suggest_deck(load_history())
+            if d is None:
+                self.log("no match history yet: run `python -m crvc coach`")
+            else:
+                self.bus.emit("deck", **asdict(d))
+
     # ------------------------------------------------------------- commands
     def submit_partial(self, text: str, utt_id: int, stable: bool = False) -> None:
         """Speculative execution: fire commands that are already complete in
@@ -191,15 +272,16 @@ class Controller:
         with self._partial_lock:
             if utt_id in self._finalized:
                 return
-            done = self._spec.get(utt_id, 0)
-            if n <= done:
+            fired = self._spec.setdefault(utt_id, [])
+            todo = _unfired(cmds[:n], fired)
+            if not todo:
                 return
             t = time.perf_counter()
             group = self._utt_group.setdefault(utt_id, next(self._groups))
-            for c in cmds[done:n]:
+            for c in todo:
                 self.log(f'early: "{text}" -> {c.describe()}')
                 self._enqueue(Job(next(self._ids), c, t, t, t, group, early=True, utt=utt_id))
-            self._spec[utt_id] = n
+            fired += todo
 
     def _stable_partial_loop(self) -> None:
         """If the live transcript stops changing for a moment, the speaker has
@@ -226,7 +308,7 @@ class Controller:
         with self._partial_lock:
             if self._last_partial and self._last_partial[1] == utt_id:
                 self._last_partial = None
-            skip = self._spec.pop(utt_id, 0) if utt_id is not None else 0
+            fired = self._spec.pop(utt_id, []) if utt_id is not None else []
             if utt_id is not None:
                 self._finalized.add(utt_id)
         group = self._utt_group.pop(utt_id, None) if utt_id is not None else None
@@ -235,8 +317,8 @@ class Controller:
                       parse_ms=round((t_parsed - t_heard) * 1000, 2), paused=self.paused,
                       asr_ms=round((t_heard - t_speech_end) * 1000) if t_speech_end else None)
         self.log(f'heard: "{text}" -> ' + "; ".join(c.describe() for c in cmds)
-                 + (f"  ({skip} already fired early)" if skip else ""))
-        if utt_id is not None and skip:
+                 + (f"  ({len(fired)} already fired early)" if fired else ""))
+        if fired:
             self._report_early(utt_id, t_heard, t_speech_end)
 
         if any(c.kind == "resume" for c in cmds):
@@ -262,11 +344,11 @@ class Controller:
         plays = [c for c in cmds if c.kind == "play"]
         if plays:
             self._last_plays = plays
-        for i, c in enumerate(cmds):
-            if i < skip:
-                continue  # already executed from the partial transcript
+        for c in _unfired(cmds, fired):
             if c.kind == "learn":
                 self.learn(c.slot, c.card)
+            elif c.kind in ("suggest", "confirm", "threat", "deck"):
+                self._advisor_command(c)
             elif c.kind == "error":
                 self.bus.emit("job", id=next(self._ids), group=group, desc=c.describe(), status="failed",
                               detail=c.error)

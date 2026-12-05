@@ -13,7 +13,7 @@ import pytest
 from crvc.config import DEFAULT_MODEL_DIR, Config
 from crvc.controller import Controller, EventBus
 from crvc.devices import SimDevice
-from crvc.parser import grammar_vocabulary
+from crvc.parser import grammar_phrases
 from crvc.sim import Simulator
 from crvc.vision import HandReader
 
@@ -27,7 +27,7 @@ pytestmark = pytest.mark.skipif(
 def recognizer():
     from crvc.speech import Recognizer
 
-    return Recognizer(str(DEFAULT_MODEL_DIR), grammar_vocabulary())
+    return Recognizer(str(DEFAULT_MODEL_DIR), grammar_phrases())
 
 
 def _say(tmp_path, text) -> str:

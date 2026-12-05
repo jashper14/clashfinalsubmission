@@ -45,6 +45,9 @@ TILE_WORDS = {"tile", "tiles", "at", "x", "column"}
 SEPARATORS = {"then", "and", "also", "next", "after", "plus"}
 CANCEL_WORDS = {"cancel", "stop", "abort", "clear", "nevermind"}
 REPEAT_WORDS = {"again", "repeat", "same"}
+SUGGEST_WORDS = {"suggest", "suggestion"}
+CONFIRM_WORDS = {"confirm"}
+THREAT_WORDS = {"tank": "tank", "swarm": "swarm", "air": "air"}
 PAUSE_WORDS = {"pause", "mute", "sleep"}
 RESUME_WORDS = {"resume", "unmute", "unpause", "wake"}
 # pick a card from your current hand by what it does
@@ -70,7 +73,7 @@ FILLER_WORDS = {
 class Command:
     """One thing the controller should do."""
 
-    kind: str  # play | cancel | learn | repeat | pause | resume | error
+    kind: str  # play | cancel | learn | repeat | pause | resume | suggest | confirm | threat | deck | error
     card: Card | None = None
     slot: int | None = None  # 0-based hand slot
     role: str | None = None  # spell | building | cheapest | tank
@@ -85,6 +88,8 @@ class Command:
             return f"{who} -> {where}"
         if self.kind == "learn":
             return f"learn slot {self.slot + 1} = {self.card.name if self.card else '?'}"
+        if self.kind == "threat":
+            return f"enemy {self.role} on the {self.location.lateral}"
         if self.kind == "error":
             return f"error: {self.error}"
         return self.kind
@@ -175,7 +180,16 @@ class CommandParser:
     def _parse_tokens(self, tokens: list[str], text: str) -> list[Command]:
         if not tokens:
             return []
+        core = [t for t in tokens if t not in {"the", "a"}]  # noise is often heard as "the"
+        if len(core) == 3 and core[0] == "enemy" and core[1] in THREAT_WORDS and core[2] in LEFT_WORDS | RIGHT_WORDS:
+            return [Command("threat", role=THREAT_WORDS[core[1]], location=LocationSpec("bridge", core[2]), text=text)]
+        if core == ["show", "deck"]:
+            return [Command("deck", text=text)]
         no_cards = not self._find_mentions(tokens)
+        if no_cards and any(t in SUGGEST_WORDS for t in tokens):
+            return [Command("suggest", text=text)]
+        if len(core) == 1 and core[0] in CONFIRM_WORDS:
+            return [Command("confirm", text=text)]
         if no_cards and any(t in RESUME_WORDS for t in tokens):
             return [Command("resume", text=text)]
         if no_cards and any(t in PAUSE_WORDS for t in tokens):
@@ -247,6 +261,10 @@ class CommandParser:
                 hit = self._match_card_at(tokens, i, allow_fuzzy=True)
             if hit:
                 card, n = hit
+                if mentions and mentions[-1].card is card and mentions[-1].end == i:
+                    mentions[-1].end = i + n  # "fire fireball" is one card
+                    i += n
+                    continue
                 if not self._is_location_use(tokens, i, n, card):
                     mentions.append(_Mention(i, i + n, card=card))
                     i += n
@@ -325,7 +343,7 @@ _NON_CARD_WORDS = (
     FILLER_WORDS | OWN_WORDS | ENEMY_WORDS | LEFT_WORDS | RIGHT_WORDS | MIDDLE_WORDS
     | BRIDGE_WORDS | {"tower", "towers"} | KING_WORDS | BACK_WORDS | FRONT_WORDS | SLOT_WORDS
     | TILE_WORDS | SEPARATORS | CANCEL_WORDS | REPEAT_WORDS | set(NUMBER_WORDS)
-    | PAUSE_WORDS | RESUME_WORDS | set(ROLE_WORDS)
+    | PAUSE_WORDS | RESUME_WORDS | set(ROLE_WORDS) | SUGGEST_WORDS | CONFIRM_WORDS | set(THREAT_WORDS) | {"show", "deck"}
 )
 
 
@@ -381,3 +399,35 @@ def grammar_vocabulary(cards: list[Card] | None = None, macros: dict[str, str] |
     words |= _NON_CARD_WORDS
     words |= {"tile", "princess", "is", "learn"}
     return sorted(w for w in words if w and not w.isdigit())
+
+
+_SPOKEN_LOCATIONS = [
+    "left", "right", "middle", "center", "left bridge", "right bridge", "the left bridge", "the right bridge",
+    "in the middle", "the middle", "in the center", "at the left bridge", "at the right bridge",
+    "back", "at the back", "in the back", "back left", "back right", "behind the king", "behind my king",
+    "behind the left tower", "behind the right tower", "left tower", "right tower",
+    "their king", "their left tower", "their right tower", "enemy left tower", "enemy right tower", "enemy king",
+    "my left tower", "my right tower", "my king", "front left tower", "front right tower",
+    "in front of the left tower", "in front of the right tower", "in front of the king",
+]
+_VERBS = ["drop", "play", "put", "place", "cast", "deploy", "send", "use", "throw"]
+_CONTROL_PHRASES = ["cancel", "stop", "again", "repeat", "pause", "resume", "suggest", "confirm", "show deck"] + [
+    f"enemy {t} {side}" for t in THREAT_WORDS for side in ("left", "right")]
+
+
+def grammar_phrases(cards: list[Card] | None = None, macros: dict[str, str] | None = None) -> list[str]:
+    """Example commands for the recognizer.  Vosk learns word order from them,
+    which separates similar-sounding words far better than a bare word list."""
+    forms = sorted(build_alias_table(cards or CARDS))
+    roles = ["spell", "building", "cheapest card", "tank"]
+    slots = [f"slot {n}" for n in ("one", "two", "three", "four")]
+    out = [normalize_phrase(m) for m in (macros or {})] + _CONTROL_PHRASES
+    for who in forms + roles + slots:
+        for loc in _SPOKEN_LOCATIONS:
+            out += [f"{who} {loc}", f"{who} {loc} then"]
+        out += [f"{verb} {who}" for verb in _VERBS] + [f"then {who}", f"and {who}", f"slot one is {who}"]
+    units = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"]
+    nums = units + ["ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+                    "eighteen", "nineteen", "twenty", "thirty"] + [f"twenty {u}" for u in units]
+    out += [f"tile {a} {b}" for a, b in zip(nums, reversed(nums))]  # few, or noise turns into numbers
+    return [p for p in out if p]

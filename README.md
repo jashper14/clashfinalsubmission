@@ -59,6 +59,19 @@ The overlay opens at http://127.0.0.1:8765. Talk, or type into the box.
 python -m crvc demo
 ```
 
+## Before every battle in a noisy hall
+
+```bash
+python -m crvc deck "hog, valk, fireball, log, musketeer, ice spirit, cannon, skeletons"
+python -m crvc mic-setup    # measures the noise and your voice; quieter voices are ignored
+```
+
+With `player_tag` and `cr_token` in `config.json` (free token from developer.clashroyale.com, tied to your IP address),
+`python -m crvc coach` loads your current deck, reads your recent battles and suggests a cheaper deck.
+
+During a match the overlay shows a suggested move. Say `suggest` to refresh it, `confirm` to play it,
+`enemy tank left` / `enemy swarm right` / `enemy air left` to describe a push, and `show deck` for the deck suggestion.
+
 ## Playing a real match
 
 ### 1. Connect the game
